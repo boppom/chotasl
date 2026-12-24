@@ -1,0 +1,522 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Activity,
+  BarChart3,
+  Bell,
+  ClipboardList,
+  Code2,
+  PlayCircle,
+  X,
+} from 'lucide-react';
+import { AlertsView } from './components/AlertsView';
+import { BacktestView } from './components/BacktestView';
+import { CliPreviewView } from './components/CliPreviewView';
+import { CodeStudioView } from './components/CodeStudioView';
+import { LiveScannerView } from './components/LiveScannerView';
+import { OrdersLedgerView } from './components/OrdersLedgerView';
+import { ReplayDeskView } from './components/ReplayDeskView';
+import { StrategyLogicView } from './components/StrategyLogicView';
+import { TopBar } from './components/TopBar';
+import { TradeTicketSheet } from './components/TradeTicketSheet';
+import { playAlertChime, showBrowserNotification } from './lib/alertSound';
+import { toFyersSymbol } from './lib/nseUniverse';
+import {
+  REPLAY_SCENARIOS,
+  SESSION_TIMES,
+  evaluateStockReplay,
+  getScenarioBias,
+} from './lib/replayEngine';
+import {
+  AppTab,
+  BiasMode,
+  BrokerOrderRecord,
+  DEFAULT_CONFIG,
+  LiveScanResponse,
+  StrategyConfig,
+  TradeAlert,
+} from './types/strategy';
+
+const STORAGE_CONFIG_KEY = 'nse_screener_config_v1';
+const STORAGE_THEME_KEY = 'nse_screener_theme_v1';
+
+function getSecondsToNext5mCandle(bufferSec = 4): number {
+  const now = new Date();
+  const minPast = now.getMinutes() % 5;
+  const secPast = now.getSeconds();
+  const remaining = (5 - minPast) * 60 - secPast + bufferSec;
+  return Math.max(10, Math.min(310, remaining));
+}
+
+export default function App() {
+  const [activeTab, setActiveTab] = useState<AppTab>('live');
+  const [config, setConfig] = useState<StrategyConfig>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_CONFIG_KEY);
+      if (saved) return { ...DEFAULT_CONFIG, ...JSON.parse(saved) };
+    } catch {
+      // Ignore storage restrictions
+    }
+    return DEFAULT_CONFIG;
+  });
+
+  const [isDark, setIsDark] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(STORAGE_THEME_KEY) === 'dark';
+    } catch {
+      return false;
+    }
+  });
+
+  const [selectedScenarioId, setSelectedScenarioId] = useState<string>(REPLAY_SCENARIOS[0].id);
+  const [candleIndex, setCandleIndex] = useState<number>(SESSION_TIMES.length - 1);
+
+  const [liveScan, setLiveScan] = useState<LiveScanResponse | null>(null);
+  const [scanLoading, setScanLoading] = useState<boolean>(false);
+  const [scanError, setScanError] = useState<string | null>(null);
+  const [sectorOverride, setSectorOverride] = useState<string>('');
+  const [biasMode, setBiasMode] = useState<BiasMode>('live');
+  const [autoPoll, setAutoPoll] = useState<boolean>(true);
+  const [countdownSec, setCountdownSec] = useState<number>(() => getSecondsToNext5mCandle(4));
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
+  const [toastAlert, setToastAlert] = useState<TradeAlert | null>(null);
+  const [unreadCount, setUnreadCount] = useState<number>(0);
+
+  const [orders, setOrders] = useState<BrokerOrderRecord[]>([]);
+  const [ticketAlert, setTicketAlert] = useState<TradeAlert | null>(null);
+  const [selectedDetailTicker, setSelectedDetailTicker] = useState<string | null>(null);
+
+  const seenAlertIdsRef = useRef<Set<string>>(new Set());
+  const firstScanDoneRef = useRef<boolean>(false);
+
+  useEffect(() => {
+    const root = document.documentElement;
+    if (isDark) root.classList.add('dark');
+    else root.classList.remove('dark');
+    try {
+      localStorage.setItem(STORAGE_THEME_KEY, isDark ? 'dark' : 'light');
+    } catch {
+      // Ignore storage restrictions
+    }
+  }, [isDark]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(config));
+    } catch {
+      // Ignore storage restrictions
+    }
+  }, [config]);
+
+  const fetchOrders = useCallback(async () => {
+    try {
+      const ordersRes = await fetch('/api/fyers/orders');
+      if (ordersRes.ok) {
+        const j = (await ordersRes.json()) as { orders?: BrokerOrderRecord[] };
+        setOrders(j.orders ?? []);
+      }
+    } catch {
+      // Non-blocking background check
+    }
+  }, []);
+
+  const runLiveScan = useCallback(
+    async (force = false) => {
+      setScanLoading(true);
+      setScanError(null);
+      try {
+        const params = new URLSearchParams({
+          risk: String(config.riskPerTrade),
+          buffer: String(config.triggerBufferPct),
+          maxMove: String(config.maxMovePct),
+          maxReentries: String(config.maxReentries),
+          emaPeriod: String(config.emaPeriod),
+          exitMode: config.exitMode,
+          provider: config.dataProvider,
+          biasMode,
+        });
+        if (sectorOverride) params.set('sectorOverride', sectorOverride);
+        if (force) params.set('force', '1');
+
+        const resp = await fetch(`/api/live/scan?${params.toString()}`);
+        const json = (await resp.json()) as LiveScanResponse & { error?: string };
+
+        if (!resp.ok || !json.ok) {
+          setScanError(json.error || 'Unable to fetch live NSE intraday candles.');
+          return;
+        }
+
+        setLiveScan(json);
+        setCountdownSec(getSecondsToNext5mCandle(config.pollBufferSec));
+
+        const incoming = json.alerts ?? [];
+        if (!firstScanDoneRef.current) {
+          incoming.forEach((a) => seenAlertIdsRef.current.add(a.id));
+          firstScanDoneRef.current = true;
+          const actionableCount = incoming.filter((a) => a.isLiveActionable).length;
+          setUnreadCount(actionableCount);
+        } else {
+          const fresh = incoming.filter((a) => !seenAlertIdsRef.current.has(a.id));
+          if (fresh.length > 0) {
+            fresh.forEach((a) => seenAlertIdsRef.current.add(a.id));
+            const top = fresh[0];
+            setToastAlert(top);
+            setUnreadCount((c) => c + fresh.length);
+            if (soundEnabled) {
+              if (top.kind === 'ENTRY_TRIGGERED') playAlertChime('entry');
+              else if (top.kind === 'TARGET_1_2_BOOKED') playAlertChime('book');
+              else if (top.kind === 'SL_HIT' || top.kind === 'LOCKED_MAX_SL') playAlertChime('sl');
+              else playAlertChime('signal');
+            }
+            showBrowserNotification(top.title, top.message);
+          }
+        }
+      } catch {
+        setScanError('Could not reach scanner backend (/api/live/scan).');
+      } finally {
+        setScanLoading(false);
+      }
+    },
+    [
+      config.riskPerTrade,
+      config.triggerBufferPct,
+      config.maxMovePct,
+      config.maxReentries,
+      config.emaPeriod,
+      config.exitMode,
+      config.dataProvider,
+      config.pollBufferSec,
+      sectorOverride,
+      biasMode,
+      soundEnabled,
+    ]
+  );
+
+  useEffect(() => {
+    void fetchOrders();
+    void runLiveScan(false);
+  }, [fetchOrders, runLiveScan]);
+
+  useEffect(() => {
+    if (!autoPoll) return;
+    const interval = window.setInterval(() => {
+      setCountdownSec((prev) => {
+        if (prev <= 1) {
+          void runLiveScan(true);
+          return getSecondsToNext5mCandle(config.pollBufferSec);
+        }
+        return prev - 1;
+      });
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [autoPoll, runLiveScan, config.pollBufferSec]);
+
+  const replayAlerts: TradeAlert[] = useMemo(() => {
+    const scenario =
+      REPLAY_SCENARIOS.find((s) => s.id === selectedScenarioId) ?? REPLAY_SCENARIOS[0];
+    const bias = getScenarioBias(scenario);
+    const side: 'BUY' | 'SELL' = bias === 'LONG' ? 'BUY' : 'SELL';
+    const items: TradeAlert[] = [];
+
+    for (const st of scenario.stocks) {
+      const snap = evaluateStockReplay(
+        st,
+        bias,
+        config,
+        Math.min(candleIndex, SESSION_TIMES.length - 1)
+      );
+      snap.events.forEach((ev, idx) => {
+        if (ev.type === 'info') return;
+        const kind =
+          ev.type === 'entry'
+            ? 'ENTRY_TRIGGERED'
+            : ev.type === 'signal'
+            ? 'LOWEST_VOL_SIGNAL'
+            : ev.type === 'trail'
+            ? 'ORDER_TRAILED'
+            : ev.type === 'book'
+            ? 'TARGET_1_2_BOOKED'
+            : ev.type === 'sl'
+            ? ev.message.includes('locked')
+              ? 'LOCKED_MAX_SL'
+              : 'SL_HIT'
+            : ev.message.includes('EMA')
+            ? 'EXIT_EMA10'
+            : 'EXIT_TIME';
+        const entry = snap.entryPrice ?? snap.activeSignal?.triggerPrice ?? snap.currentPrice;
+        const rawSl = snap.currentSL ?? snap.activeSignal?.stopLoss;
+        const sl =
+          rawSl && rawSl > 0
+            ? rawSl
+            : Number((side === 'BUY' ? entry * 0.995 : entry * 1.005).toFixed(2));
+        const slDist = Math.abs(entry - sl);
+        const target =
+          snap.target1to2 && snap.target1to2 > 0
+            ? snap.target1to2
+            : snap.activeSignal?.targetPrice && snap.activeSignal.targetPrice > 0
+            ? snap.activeSignal.targetPrice
+            : Number(
+                (side === 'BUY' ? entry + slDist * 2 : Math.max(0.05, entry - slDist * 2)).toFixed(2)
+              );
+        items.push({
+          id: `replay:${scenario.date}:${snap.ticker}:${ev.time}:${idx}`,
+          kind,
+          ticker: snap.ticker,
+          segment: 'FNO',
+          sectorName: scenario.selectedSector,
+          fyersSymbol: toFyersSymbol(snap.ticker),
+          bias,
+          side,
+          time: ev.time,
+          sessionDate: scenario.date,
+          title:
+            kind === 'ENTRY_TRIGGERED'
+              ? `SAMPLE ENTRY: ${side} ${snap.ticker.replace(/\.NS$/i, '')}`
+              : `${snap.ticker.replace(/\.NS$/i, '')} · ${kind.replace(/_/g, ' ')}`,
+          message: ev.message,
+          candleVolume:
+            kind === 'LOWEST_VOL_SIGNAL' || kind === 'ORDER_TRAILED'
+              ? snap.activeSignal?.candleVolume
+              : undefined,
+          prevLowestVolume:
+            kind === 'LOWEST_VOL_SIGNAL' || kind === 'ORDER_TRAILED'
+              ? snap.activeSignal?.prevDayLowestVolume
+              : undefined,
+          triggerPrice: Number(entry.toFixed(2)),
+          stopLoss: Number(sl.toFixed(2)),
+          slPoints: slDist > 0 ? Number(slDist.toFixed(2)) : undefined,
+          targetPrice: Number(target.toFixed(2)),
+          quantity:
+            snap.qtyInitial ||
+            snap.activeSignal?.quantity ||
+            (slDist > 0 ? Math.max(1, Math.floor(config.riskPerTrade / slDist)) : 1),
+          isLiveActionable: kind === 'ENTRY_TRIGGERED' || kind === 'LOWEST_VOL_SIGNAL',
+        });
+      });
+    }
+    return items.sort((a, b) => b.time.localeCompare(a.time));
+  }, [selectedScenarioId, config, candleIndex]);
+
+  const effectiveAlerts = liveScan ? liveScan.alerts : replayAlerts;
+  const alertSourceLabel = liveScan
+    ? `${liveScan.providerUsed} · ${liveScan.sessionDate}`
+    : 'Replay Sample Fixture';
+
+  const handleSelectTab = (tab: AppTab) => {
+    setActiveTab(tab);
+    if (tab === 'alerts') setUnreadCount(0);
+    if (tab === 'live') setSelectedDetailTicker(null);
+  };
+
+  const handleInspectStock = (ticker: string) => {
+    setSelectedDetailTicker(ticker);
+    setActiveTab('live');
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
+  const isCodeGroup = activeTab === 'code' || activeTab === 'cli' || activeTab === 'rules';
+
+  return (
+    <div className="min-h-screen flex flex-col bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
+      <TopBar
+        activeTab={activeTab}
+        onSelectTab={handleSelectTab}
+        onScanNow={() => void runLiveScan(true)}
+        scanning={scanLoading}
+        unreadAlerts={unreadCount}
+      />
+
+      {/* In-App Real-Time Alert Toast */}
+      {toastAlert && (
+        <div className="sticky top-[54px] md:top-16 z-20 px-4 py-2.5 bg-slate-900 text-white border-b border-slate-700 flex items-center justify-between gap-3 text-xs">
+          <div className="min-w-0 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            <span className="font-mono font-bold text-amber-300">
+              {toastAlert.kind === 'ENTRY_TRIGGERED' ? 'LIVE ENTRY' : 'NEW ALERT'}
+            </span>
+            <span className="font-semibold truncate">{toastAlert.title}</span>
+            <span className="text-slate-300 font-mono tabular-nums">
+              {toastAlert.time} IST
+            </span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                handleInspectStock(toastAlert.ticker);
+                setToastAlert(null);
+              }}
+              className="px-2.5 py-1 bg-blue-600 hover:bg-blue-500 text-white font-semibold rounded"
+            >
+              View
+            </button>
+            <button
+              type="button"
+              onClick={() => setToastAlert(null)}
+              aria-label="Dismiss alert toast"
+              className="p-1 text-slate-400 hover:text-white"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Main Content Area */}
+      <main className="flex-1 w-full max-w-[1440px] mx-auto px-4 md:px-6 py-5 md:py-8 pb-24 md:pb-10">
+        {activeTab === 'live' && (
+          <LiveScannerView
+            config={config}
+            scan={liveScan}
+            loading={scanLoading}
+            error={scanError}
+            autoPoll={autoPoll}
+            onToggleAutoPoll={() => setAutoPoll((v) => !v)}
+            countdownSec={countdownSec}
+            soundEnabled={soundEnabled}
+            onToggleSound={() => setSoundEnabled((v) => !v)}
+            sectorOverride={sectorOverride}
+            onSectorOverrideChange={setSectorOverride}
+            biasMode={biasMode}
+            onBiasModeChange={(m) => {
+              setBiasMode(m);
+              setSelectedDetailTicker(null);
+            }}
+            onManualScan={() => void runLiveScan(true)}
+            onOpenTradeTicket={(a) => setTicketAlert(a)}
+            onOpenAlerts={() => handleSelectTab('alerts')}
+            onOpenReplay={() => handleSelectTab('replay')}
+            selectedDetailTicker={selectedDetailTicker}
+            onSelectDetailTicker={setSelectedDetailTicker}
+            isDark={isDark}
+            onToggleTheme={() => setIsDark((d) => !d)}
+          />
+        )}
+
+        {activeTab === 'alerts' && (
+          <AlertsView
+            alerts={effectiveAlerts}
+            soundEnabled={soundEnabled}
+            onToggleSound={() => setSoundEnabled((v) => !v)}
+            onOpenTradeTicket={(a) => setTicketAlert(a)}
+            onInspectStock={handleInspectStock}
+            sourceLabel={alertSourceLabel}
+          />
+        )}
+
+        {activeTab === 'backtest' && <BacktestView config={config} />}
+
+        {activeTab === 'fyers' && (
+          <OrdersLedgerView orders={orders} onRefresh={() => void fetchOrders()} />
+        )}
+
+        {activeTab === 'replay' && (
+          <ReplayDeskView
+            config={config}
+            onConfigChange={setConfig}
+            selectedScenarioId={selectedScenarioId}
+            onSelectScenario={setSelectedScenarioId}
+            candleIndex={candleIndex}
+            onCandleIndexChange={setCandleIndex}
+          />
+        )}
+
+        {isCodeGroup && (
+          <div className="space-y-6">
+            <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl w-fit">
+              {(
+                [
+                  ['code', 'Python Files'],
+                  ['cli', 'CLI Preview'],
+                  ['rules', 'Strategy Rules'],
+                ] as [AppTab, string][]
+              ).map(([id, label]) => (
+                <button
+                  key={id}
+                  type="button"
+                  onClick={() => setActiveTab(id)}
+                  className={`min-h-[36px] px-3 text-xs font-medium rounded-lg whitespace-nowrap transition-colors ${
+                    activeTab === id
+                      ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+
+            {activeTab === 'code' && (
+              <CodeStudioView
+                config={config}
+                onConfigChange={setConfig}
+                isDark={isDark}
+                onToggleTheme={() => setIsDark((d) => !d)}
+              />
+            )}
+            {activeTab === 'cli' && (
+              <CliPreviewView
+                config={config}
+                selectedScenarioId={selectedScenarioId}
+                onSelectScenario={setSelectedScenarioId}
+                candleIndex={candleIndex}
+              />
+            )}
+            {activeTab === 'rules' && <StrategyLogicView config={config} />}
+          </div>
+        )}
+      </main>
+
+      <footer className="hidden md:block border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-950">
+        <div className="max-w-[1440px] mx-auto px-6 py-4 flex items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
+          <span>NSE F&amp;O 5-minute live scanner · lowest-volume alert &amp; paper trade workbench</span>
+          <span>Verify live broker strikes, lot sizes, margins, and circuits before placing orders.</span>
+        </div>
+      </footer>
+
+      {/* Mobile Fixed Thumb-Zone Bottom Tab Bar (< md) */}
+      <nav
+        aria-label="Mobile bottom navigation"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-[60px] bg-white/95 dark:bg-slate-950/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-6 items-center"
+      >
+        {(
+          [
+            { id: 'live', label: 'Live', Icon: Activity },
+            { id: 'alerts', label: 'Alerts', Icon: Bell },
+            { id: 'backtest', label: 'Test', Icon: BarChart3 },
+            { id: 'fyers', label: 'Orders', Icon: ClipboardList },
+            { id: 'replay', label: 'Replay', Icon: PlayCircle },
+            { id: 'code', label: 'Code', Icon: Code2 },
+          ] as { id: AppTab; label: string; Icon: typeof Activity }[]
+        ).map(({ id, label, Icon }) => {
+          const active = id === 'code' ? isCodeGroup : activeTab === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => handleSelectTab(id)}
+              className={`relative min-h-[48px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+                active
+                  ? 'text-blue-700 dark:text-sky-400 font-semibold'
+                  : 'text-slate-500 dark:text-slate-400'
+              }`}
+            >
+              <Icon className="w-5 h-5" aria-hidden="true" />
+              <span className="text-[10px] leading-tight tracking-tight">{label}</span>
+              {id === 'alerts' && unreadCount > 0 && (
+                <span className="absolute top-1.5 right-3 min-w-[16px] h-4 px-1 rounded-full bg-red-600 text-white text-[9px] font-mono font-bold flex items-center justify-center">
+                  {unreadCount > 9 ? '9+' : unreadCount}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Paper Trade Bottom Sheet / Modal */}
+      <TradeTicketSheet
+        alert={ticketAlert}
+        onClose={() => setTicketAlert(null)}
+        onOrderSubmitted={(order) => setOrders((prev) => [order, ...prev])}
+      />
+    </div>
+  );
+}

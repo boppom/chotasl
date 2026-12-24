@@ -1,0 +1,6 @@
+{
+  "name": "NSE Intraday Screener",
+  "description": "Production-ready Python intraday stock screener generator, Fyers/yfinance adapter builder, and 5-minute strategy replay workbench for NSE F&O stocks.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

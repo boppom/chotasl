@@ -1,0 +1,147 @@
+import { useState } from 'react';
+import { Check, Copy, RefreshCw } from 'lucide-react';
+import { cleanTickerName, copyToClipboard } from '../lib/atmStrike';
+import { formatInr, formatPct, getEquityCapitalMetrics } from '../lib/optionPricing';
+import { BrokerOrderRecord } from '../types/strategy';
+
+interface OrdersLedgerViewProps {
+  orders: BrokerOrderRecord[];
+  onRefresh: () => void;
+}
+
+export function OrdersLedgerView({ orders, onRefresh }: OrdersLedgerViewProps) {
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+
+  const handleCopySymbol = async (id: string, ticker: string) => {
+    await copyToClipboard(cleanTickerName(ticker));
+    setCopiedId(id);
+    window.setTimeout(() => setCopiedId(null), 1400);
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
+        <div className="space-y-1">
+          <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+            Paper Trade Book
+          </h1>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Track simulated entries, stop losses, 1:2 targets, and copy symbols directly to your broker.
+          </p>
+        </div>
+
+        <button
+          type="button"
+          onClick={onRefresh}
+          className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+        >
+          <RefreshCw className="w-3.5 h-3.5" aria-hidden="true" />
+          Refresh
+        </button>
+      </div>
+
+      {orders.length === 0 ? (
+        <div className="p-10 text-center rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-1.5">
+          <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+            No paper trades logged yet
+          </p>
+          <p className="text-xs text-slate-500 dark:text-slate-400">
+            Tap Paper Trade on any signal from Live Scanner or Alerts to record a trade with Entry, SL, 1:2 Target, and Quantity.
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {orders.map((ord) => {
+            const clean = cleanTickerName(ord.ticker);
+            const m = getEquityCapitalMetrics(ord.entryPrice, ord.stopLoss, ord.targetPrice, ord.qty);
+            return (
+              <div
+                key={ord.id}
+                className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+                    <span
+                      className={`font-bold ${
+                        ord.side === 'BUY'
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-red-700 dark:text-red-400'
+                      }`}
+                    >
+                      {ord.side}
+                    </span>
+                    <span className="text-sm font-bold text-slate-900 dark:text-white">
+                      {clean}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleCopySymbol(ord.id, ord.ticker)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] rounded border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+                    >
+                      {copiedId === ord.id ? (
+                        <Check className="w-3 h-3 text-emerald-600" aria-hidden="true" />
+                      ) : (
+                        <Copy className="w-3 h-3" aria-hidden="true" />
+                      )}
+                      {copiedId === ord.id ? 'Copied' : 'Copy'}
+                    </button>
+                  </div>
+                  <span className="text-[11px] font-mono font-semibold text-blue-700 dark:text-sky-400">
+                    {ord.brokerOrderId || ord.id}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-6 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs font-mono tabular-nums">
+                  <div>
+                    <div className="text-[10px] text-slate-400">Entry</div>
+                    <div className="font-semibold text-slate-900 dark:text-white">
+                      ₹{ord.entryPrice.toFixed(2)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-400">Capital (5x)</div>
+                    <div className="font-semibold text-slate-900 dark:text-white">
+                      {formatInr(m.marginCapital)}
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-400">Stop Loss</div>
+                    <div className="font-semibold text-red-700 dark:text-red-400">
+                      ₹{ord.stopLoss.toFixed(2)}
+                    </div>
+                    <div className="text-[10px] text-red-700/80 dark:text-red-400/80">
+                      -{formatInr(m.lossAmt)} (-{formatPct(m.lossPctOnMargin)})
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-400">1:2 Target</div>
+                    <div className="font-semibold text-emerald-700 dark:text-emerald-400">
+                      ₹{ord.targetPrice.toFixed(2)}
+                    </div>
+                    <div className="text-[10px] text-emerald-700/80 dark:text-emerald-400/80">
+                      +{formatInr(m.profitAmt)} (+{formatPct(m.profitPctOnMargin)})
+                    </div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-400">Qty</div>
+                    <div className="font-semibold text-slate-900 dark:text-white">{ord.qty}</div>
+                  </div>
+                  <div>
+                    <div className="text-[10px] text-slate-400">Risk / Reward</div>
+                    <div className="font-semibold text-slate-700 dark:text-slate-300">
+                      -{formatPct(m.lossPctOnMargin)} / +{formatPct(m.profitPctOnMargin)}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
+                  {ord.orderType === 'STOP_LIMIT' ? 'SL-Limit' : ord.orderType} · {ord.createdAtIst}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}

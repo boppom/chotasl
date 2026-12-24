@@ -1,0 +1,1382 @@
+import 'dotenv/config';
+import express, { Request, Response } from 'express';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { createServer as createViteServer } from 'vite';
+import {
+  ALL_ALLOWED_INDEX_SYMBOLS,
+  ALL_ALLOWED_STOCK_SYMBOLS,
+  NIFTY_50_BREADTH_SYMBOLS,
+  SECTOR_DEFINITIONS,
+  getIstNowParts,
+  getStockSegment,
+  toFyersSymbol,
+} from './src/lib/nseUniverse';
+import {
+  MultiDayIndexSeries,
+  MultiDaySymbolSeries,
+  runHistoricalBacktest,
+} from './src/lib/backtestEngine';
+import { estimateBlackScholesOption } from './src/lib/optionPricing';
+import { evaluateStockReplay } from './src/lib/replayEngine';
+import {
+  AlertKind,
+  BacktestTimeframe,
+  BiasMode,
+  BreadthShiftStatus,
+  BreadthStockItem,
+  BrokerOrderRecord,
+  Candle,
+  DEFAULT_CONFIG,
+  ExitMode,
+  LiveScanResponse,
+  MarketBias,
+  MarketBreadth,
+  MarketDirectionLabel,
+  SectorInfo,
+  StockFixture,
+  StrategyConfig,
+  TradeAlert,
+  TradeSnapshot,
+} from './src/types/strategy';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = Number(process.env.PORT) || 3000;
+const YAHOO_CHART_HOSTS = [
+  'https://query1.finance.yahoo.com',
+  'https://query2.finance.yahoo.com',
+];
+const FYERS_API_HOST = 'https://api-t1.fyers.in';
+
+interface RawSessionSeries {
+  symbol: string;
+  sessionDate: string;
+  prevClose: number;
+  pctChangeAt0925: number;
+  latestClose: number;
+  latestPctChange: number;
+  candles: Candle[];
+}
+
+interface CacheEntry<T> {
+  expiresAt: number;
+  data: T;
+}
+
+const seriesCache = new Map<string, CacheEntry<RawSessionSeries>>();
+const scanCache = new Map<string, CacheEntry<LiveScanResponse>>();
+const orderLedger: BrokerOrderRecord[] = [];
+const sentTelegramAlerts = new Set<string>();
+const recentOrderFingerprints = new Map<string, number>();
+
+const SERIES_CACHE_MS = 45_000;
+const SCAN_CACHE_MS = 20_000;
+const ORDER_DEDUP_MS = 15_000;
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function getFyersCredentials(): {
+  clientId: string;
+  accessToken: string;
+  secretKey: string;
+  redirectUri: string;
+} {
+  return {
+    clientId: (process.env.FYERS_CLIENT_ID || '').trim(),
+    accessToken: (process.env.FYERS_ACCESS_TOKEN || '').trim(),
+    secretKey: (process.env.FYERS_SECRET_KEY || '').trim(),
+    redirectUri:
+      (process.env.FYERS_REDIRECT_URI || '').trim() ||
+      `${(process.env.APP_URL || 'http://localhost:3000').replace(/\/$/, '')}/api/fyers/callback`,
+  };
+}
+
+function maskId(val: string): string | null {
+  if (!val) return null;
+  if (val.length <= 6) return '••••••';
+  return `${val.slice(0, 4)}••••${val.slice(-3)}`;
+}
+
+function formatIstDateAndHm(unixSec: number): { dateStr: string; hm: string } {
+  // IST is fixed UTC+05:30 (19,800s) with no daylight saving time — zero Intl allocation overhead
+  const dt = new Date((unixSec + 19800) * 1000);
+  const y = dt.getUTCFullYear();
+  const m = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(dt.getUTCDate()).padStart(2, '0');
+  const hh = String(dt.getUTCHours()).padStart(2, '0');
+  const mm = String(dt.getUTCMinutes()).padStart(2, '0');
+  return { dateStr: `${y}-${m}-${d}`, hm: `${hh}:${mm}` };
+}
+
+function clampNumber(val: unknown, fallback: number, min: number, max: number): number {
+  const n = Number(val);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.min(max, Math.max(min, n));
+}
+
+function sanitizeConfigFromQuery(query: Request['query']): StrategyConfig & {
+  sectorOverride: string | null;
+  requestedProvider: 'yfinance' | 'fyers';
+  biasMode: BiasMode;
+} {
+  const exitRaw = String(query.exitMode ?? DEFAULT_CONFIG.exitMode);
+  const exitMode: ExitMode =
+    exitRaw === 'time' || exitRaw === 'ema10' ? exitRaw : 'both';
+  const sectorRaw = typeof query.sectorOverride === 'string' ? query.sectorOverride.trim() : '';
+  const validSector = SECTOR_DEFINITIONS.some((s) => s.name === sectorRaw) ? sectorRaw : null;
+  const requestedProvider =
+    String(query.provider ?? 'yfinance').toLowerCase() === 'fyers' ? 'fyers' : 'yfinance';
+  const biasMode: BiasMode =
+    String(query.biasMode ?? 'live').toLowerCase() === '0925' ? '0925' : 'live';
+
+  return {
+    ...DEFAULT_CONFIG,
+    riskPerTrade: clampNumber(query.risk, DEFAULT_CONFIG.riskPerTrade, 100, 500_000),
+    triggerBufferPct: clampNumber(query.buffer, DEFAULT_CONFIG.triggerBufferPct, 0, 0.5),
+    maxMovePct: clampNumber(query.maxMove, DEFAULT_CONFIG.maxMovePct, 1, 15),
+    maxReentries: Math.round(clampNumber(query.maxReentries, DEFAULT_CONFIG.maxReentries, 1, 3)),
+    emaPeriod: Math.round(clampNumber(query.emaPeriod, DEFAULT_CONFIG.emaPeriod, 5, 50)),
+    exitMode,
+    dataProvider: requestedProvider,
+    sectorOverride: validSector,
+    requestedProvider,
+    biasMode,
+  };
+}
+
+function isAllowedYahooSymbol(symbol: string): boolean {
+  return ALL_ALLOWED_STOCK_SYMBOLS.has(symbol) || ALL_ALLOWED_INDEX_SYMBOLS.has(symbol);
+}
+
+async function mapWithConcurrency<T, R>(
+  items: T[],
+  limit: number,
+  fn: (item: T) => Promise<R>
+): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let idx = 0;
+
+  async function worker() {
+    while (idx < items.length) {
+      const current = idx++;
+      results[current] = await fn(items[current]);
+    }
+  }
+
+  const workers = Array.from({ length: Math.min(limit, items.length) }, () => worker());
+  await Promise.all(workers);
+  return results;
+}
+
+async function fetchYahooSession(symbol: string): Promise<RawSessionSeries | null> {
+  if (!isAllowedYahooSymbol(symbol)) return null;
+
+  const cacheKey = `yf:${symbol}`;
+  const hit = seriesCache.get(cacheKey);
+  if (hit && hit.expiresAt > Date.now()) {
+    return hit.data;
+  }
+
+  const encoded = encodeURIComponent(symbol);
+
+  try {
+    let resp: globalThis.Response | null = null;
+    for (let attempt = 0; attempt < YAHOO_CHART_HOSTS.length; attempt++) {
+      const host = YAHOO_CHART_HOSTS[attempt];
+      const url = `${host}/v8/finance/chart/${encoded}?range=5d&interval=5m&includePrePost=false`;
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 9000);
+      try {
+        const candidate = await fetch(url, {
+          signal: controller.signal,
+          headers: {
+            'User-Agent': 'Mozilla/5.0',
+            Accept: 'application/json',
+          },
+        });
+        clearTimeout(timer);
+        if (candidate.ok) {
+          resp = candidate;
+          break;
+        }
+      } catch {
+        clearTimeout(timer);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    }
+
+    if (!resp) return null;
+    const json = (await resp.json()) as {
+      chart?: {
+        result?: Array<{
+          meta?: { chartPreviousClose?: number; previousClose?: number; regularMarketPrice?: number };
+          timestamp?: number[];
+          indicators?: {
+            quote?: Array<{
+              open?: Array<number | null>;
+              high?: Array<number | null>;
+              low?: Array<number | null>;
+              close?: Array<number | null>;
+              volume?: Array<number | null>;
+            }>;
+          };
+        }>;
+      };
+    };
+
+    const result = json.chart?.result?.[0];
+    const timestamps = result?.timestamp;
+    const quote = result?.indicators?.quote?.[0];
+    if (!result || !timestamps || !quote || timestamps.length === 0) return null;
+
+    // Group bars by IST trading day
+    const byDate = new Map<string, Candle[]>();
+    const lastCloseByDate = new Map<string, number>();
+
+    for (let i = 0; i < timestamps.length; i++) {
+      const o = quote.open?.[i];
+      const h = quote.high?.[i];
+      const l = quote.low?.[i];
+      const c = quote.close?.[i];
+      const v = quote.volume?.[i] ?? 0;
+      if (o == null || h == null || l == null || c == null) continue;
+      if (!Number.isFinite(o) || !Number.isFinite(h) || !Number.isFinite(l) || !Number.isFinite(c)) {
+        continue;
+      }
+
+      const { dateStr, hm } = formatIstDateAndHm(timestamps[i]);
+      if (hm < '09:15' || hm > '15:25') continue;
+
+      const candle: Candle = {
+        time: hm,
+        open: round2(o),
+        high: round2(h),
+        low: round2(l),
+        close: round2(c),
+        volume: Math.max(0, Math.round(v ?? 0)),
+      };
+      const bucket = byDate.get(dateStr) ?? [];
+      bucket.push(candle);
+      byDate.set(dateStr, bucket);
+      lastCloseByDate.set(dateStr, candle.close);
+    }
+
+    const sortedDates = Array.from(byDate.keys()).sort();
+    if (sortedDates.length === 0) return null;
+
+    const latestDate = sortedDates[sortedDates.length - 1];
+    const sessionCandles = byDate.get(latestDate) ?? [];
+    if (sessionCandles.length === 0) return null;
+
+    const priorDate = sortedDates.length >= 2 ? sortedDates[sortedDates.length - 2] : null;
+    const prevClose =
+      (priorDate ? lastCloseByDate.get(priorDate) : undefined) ??
+      result.meta?.previousClose ??
+      result.meta?.chartPreviousClose ??
+      sessionCandles[0].open;
+
+    if (!prevClose || prevClose <= 0) return null;
+
+    // Deduplicate same HH:MM bars keeping latest
+    const dedup = new Map<string, Candle>();
+    for (const c of sessionCandles) dedup.set(c.time, c);
+    const candles = Array.from(dedup.values()).sort((a, b) => a.time.localeCompare(b.time));
+
+    const snap0925 = candles.filter((c) => c.time <= '09:25');
+    const price0925 = (snap0925.length ? snap0925[snap0925.length - 1] : candles[0]).close;
+    const latestClose = candles[candles.length - 1].close;
+
+    const series: RawSessionSeries = {
+      symbol,
+      sessionDate: latestDate,
+      prevClose: round2(prevClose),
+      pctChangeAt0925: round2(((price0925 - prevClose) / prevClose) * 100),
+      latestClose: round2(latestClose),
+      latestPctChange: round2(((latestClose - prevClose) / prevClose) * 100),
+      candles,
+    };
+
+    seriesCache.set(cacheKey, { data: series, expiresAt: Date.now() + SERIES_CACHE_MS });
+    return series;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchFyersSession(symbol: string): Promise<RawSessionSeries | null> {
+  if (!isAllowedYahooSymbol(symbol)) return null;
+  const creds = getFyersCredentials();
+  if (!creds.clientId || !creds.accessToken) return null;
+
+  const cacheKey = `fy:${symbol}`;
+  const hit = seriesCache.get(cacheKey);
+  if (hit && hit.expiresAt > Date.now()) {
+    return hit.data;
+  }
+
+  const fyersSym = toFyersSymbol(symbol);
+  const { dateStr } = getIstNowParts();
+  const dt = new Date(`${dateStr}T00:00:00Z`);
+  dt.setUTCDate(dt.getUTCDate() - 5);
+  const rangeFrom = dt.toISOString().slice(0, 10);
+
+  try {
+    const authHeader = `${creds.clientId}:${creds.accessToken}`;
+    const url = new URL('/data/history', FYERS_API_HOST);
+    url.searchParams.set('symbol', fyersSym);
+    url.searchParams.set('resolution', '5');
+    url.searchParams.set('date_format', '1');
+    url.searchParams.set('range_from', rangeFrom);
+    url.searchParams.set('range_to', dateStr);
+    url.searchParams.set('cont_flag', '1');
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 9000);
+    const resp = await fetch(url.toString(), {
+      signal: controller.signal,
+      headers: { Authorization: authHeader, Accept: 'application/json' },
+    });
+    clearTimeout(timer);
+
+    if (!resp.ok) return null;
+    const json = (await resp.json()) as { s?: string; candles?: number[][] };
+    const rows = json.candles;
+    if (!rows || rows.length === 0) return null;
+
+    const byDate = new Map<string, Candle[]>();
+    const lastCloseByDate = new Map<string, number>();
+
+    for (const row of rows) {
+      if (row.length < 6) continue;
+      const [ts, o, h, l, c, v] = row;
+      const { dateStr: d, hm } = formatIstDateAndHm(ts);
+      if (hm < '09:15' || hm > '15:25') continue;
+      const candle: Candle = {
+        time: hm,
+        open: round2(o),
+        high: round2(h),
+        low: round2(l),
+        close: round2(c),
+        volume: Math.max(0, Math.round(v)),
+      };
+      const bucket = byDate.get(d) ?? [];
+      bucket.push(candle);
+      byDate.set(d, bucket);
+      lastCloseByDate.set(d, candle.close);
+    }
+
+    const sortedDates = Array.from(byDate.keys()).sort();
+    if (!sortedDates.length) return null;
+    const latestDate = sortedDates[sortedDates.length - 1];
+    const candles = (byDate.get(latestDate) ?? []).sort((a, b) => a.time.localeCompare(b.time));
+    if (!candles.length) return null;
+
+    const priorDate = sortedDates.length >= 2 ? sortedDates[sortedDates.length - 2] : null;
+    const prevClose = (priorDate ? lastCloseByDate.get(priorDate) : undefined) ?? candles[0].open;
+    const snap0925 = candles.filter((c) => c.time <= '09:25');
+    const price0925 = (snap0925.length ? snap0925[snap0925.length - 1] : candles[0]).close;
+    const latestClose = candles[candles.length - 1].close;
+
+    const series: RawSessionSeries = {
+      symbol,
+      sessionDate: latestDate,
+      prevClose: round2(prevClose),
+      pctChangeAt0925: round2(((price0925 - prevClose) / prevClose) * 100),
+      latestClose: round2(latestClose),
+      latestPctChange: round2(((latestClose - prevClose) / prevClose) * 100),
+      candles,
+    };
+
+    seriesCache.set(cacheKey, { data: series, expiresAt: Date.now() + SERIES_CACHE_MS });
+    return series;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchSessionSeries(
+  symbol: string,
+  provider: 'yfinance' | 'fyers'
+): Promise<RawSessionSeries | null> {
+  if (provider === 'fyers') {
+    const fyersData = await fetchFyersSession(symbol);
+    if (fyersData) return fyersData;
+  }
+  return fetchYahooSession(symbol);
+}
+
+function buildAlertsFromSnapshot(
+  snap: TradeSnapshot,
+  bias: MarketBias,
+  sessionDate: string
+): TradeAlert[] {
+  const alerts: TradeAlert[] = [];
+  const side: 'BUY' | 'SELL' = bias === 'LONG' ? 'BUY' : 'SELL';
+  const fyersSymbol = toFyersSymbol(snap.ticker);
+  const cleanTicker = snap.ticker.replace(/\.NS$/i, '');
+
+  for (let i = 0; i < snap.events.length; i++) {
+    const ev = snap.events[i];
+    if (ev.type === 'info') continue;
+
+    let kind: AlertKind = 'LOWEST_VOL_SIGNAL';
+    let title = `${cleanTicker}: Lowest-Volume Signal`;
+    let isLiveActionable = false;
+
+    if (ev.type === 'signal') {
+      kind = 'LOWEST_VOL_SIGNAL';
+      title = `${cleanTicker} · Lowest-Vol ${bias === 'SHORT' ? 'Green' : 'Red'} Candle`;
+      isLiveActionable = true;
+    } else if (ev.type === 'trail') {
+      kind = 'ORDER_TRAILED';
+      title = `${cleanTicker} · Pending ${side}-Stop Trailed`;
+      isLiveActionable = true;
+    } else if (ev.type === 'entry') {
+      kind = 'ENTRY_TRIGGERED';
+      title = `LIVE TRADE: ${side} ${cleanTicker}`;
+      isLiveActionable = true;
+    } else if (ev.type === 'book') {
+      kind = 'TARGET_1_2_BOOKED';
+      title = `${cleanTicker} · 1:2 Target Hit (Book 50%)`;
+    } else if (ev.type === 'sl') {
+      kind = ev.message.includes('locked') ? 'LOCKED_MAX_SL' : 'SL_HIT';
+      title =
+        kind === 'LOCKED_MAX_SL'
+          ? `${cleanTicker} · Max Stop-Outs Hit (Locked)`
+          : `${cleanTicker} · Stop Loss Hit`;
+    } else if (ev.type === 'exit') {
+      kind = ev.message.includes('EMA') ? 'EXIT_EMA10' : 'EXIT_TIME';
+      title =
+        kind === 'EXIT_EMA10'
+          ? `${cleanTicker} · EMA Trail Exit`
+          : `${cleanTicker} · Intraday Time Exit`;
+    }
+
+    const sig = snap.activeSignal;
+    const isCurrentActiveSig =
+      sig !== null &&
+      (ev.time === sig.candleTime ||
+        (ev.type === 'entry' && ev.time === snap.entryTime) ||
+        (ev.type === 'book' && ev.time === snap.bookedTime));
+
+    const numMatch = (re: RegExp) => {
+      const m = ev.message.match(re);
+      return m ? Number(m[1]) : undefined;
+    };
+
+    const parsedEntry = numMatch(/@\s*(\d+(?:\.\d+)?)/);
+    const parsedSl = numMatch(/SL\s*(\d+(?:\.\d+)?)/);
+    const parsedQty = numMatch(/Qty\s*(\d+)/);
+
+    const resolvedEntry =
+      (isCurrentActiveSig ? snap.entryPrice ?? sig?.triggerPrice : parsedEntry) ??
+      snap.entryPrice ??
+      sig?.triggerPrice ??
+      snap.currentPrice;
+
+    const rawSl =
+      (isCurrentActiveSig ? snap.currentSL ?? sig?.stopLoss : parsedSl) ??
+      snap.currentSL ??
+      sig?.stopLoss;
+
+    const resolvedSl =
+      rawSl && rawSl > 0
+        ? rawSl
+        : Number((side === 'BUY' ? resolvedEntry * 0.995 : resolvedEntry * 1.005).toFixed(2));
+
+    const slDist = Math.abs(resolvedEntry - resolvedSl);
+    const rawTarget = isCurrentActiveSig
+      ? snap.target1to2 ?? sig?.targetPrice
+      : undefined;
+
+    const resolvedTarget =
+      rawTarget && rawTarget > 0
+        ? rawTarget
+        : Number(
+            (side === 'BUY'
+              ? resolvedEntry + slDist * 2
+              : Math.max(0.05, resolvedEntry - slDist * 2)
+            ).toFixed(2)
+          );
+
+    const resolvedQty =
+      (isCurrentActiveSig ? snap.qtyInitial || sig?.quantity : parsedQty) ||
+      snap.qtyInitial ||
+      sig?.quantity ||
+      (slDist > 0 ? Math.max(1, Math.floor(1000 / slDist)) : 1);
+
+    alerts.push({
+      id: `${sessionDate}:${snap.ticker}:${ev.time}:${kind}:${i}`,
+      kind,
+      ticker: snap.ticker,
+      segment: snap.segment ?? getStockSegment(snap.ticker),
+      sectorName: snap.sectorName,
+      fyersSymbol,
+      bias,
+      side,
+      time: ev.time,
+      sessionDate,
+      title,
+      message: ev.message,
+      candleVolume:
+        kind === 'LOWEST_VOL_SIGNAL' || kind === 'ORDER_TRAILED'
+          ? isCurrentActiveSig
+            ? sig?.candleVolume
+            : undefined
+          : undefined,
+      prevLowestVolume:
+        kind === 'LOWEST_VOL_SIGNAL' || kind === 'ORDER_TRAILED'
+          ? isCurrentActiveSig
+            ? sig?.prevDayLowestVolume
+            : undefined
+          : undefined,
+      triggerPrice: Number(resolvedEntry.toFixed(2)),
+      stopLoss: Number(resolvedSl.toFixed(2)),
+      slPoints: slDist > 0 ? Number(slDist.toFixed(2)) : undefined,
+      targetPrice: Number(resolvedTarget.toFixed(2)),
+      quantity: resolvedQty,
+      isLiveActionable,
+    });
+  }
+
+  return alerts;
+}
+
+async function maybeSendTelegramAlerts(alerts: TradeAlert[]): Promise<void> {
+  const token = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  const chatId = (process.env.TELEGRAM_CHAT_ID || '').trim();
+  if (!token || !chatId) return;
+
+  const urgent = alerts.filter(
+    (a) =>
+      (a.kind === 'ENTRY_TRIGGERED' || a.kind === 'LOWEST_VOL_SIGNAL') &&
+      !sentTelegramAlerts.has(a.id)
+  );
+  for (const alert of urgent.slice(0, 5)) {
+    sentTelegramAlerts.add(alert.id);
+    const lines = [
+      `${alert.title} (${alert.time} IST)`,
+      alert.message,
+      alert.triggerPrice ? `Entry: ${alert.triggerPrice} | SL: ${alert.stopLoss} | Tgt: ${alert.targetPrice} | Qty: ${alert.quantity}` : '',
+    ].filter(Boolean);
+
+    try {
+      await fetch(`https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: chatId, text: lines.join('\n') }),
+      });
+    } catch {
+      // Non-fatal alert webhook failure
+    }
+  }
+}
+
+function buildFyersOrderPayload(params: {
+  fyersSymbol: string;
+  side: 'BUY' | 'SELL';
+  orderType: 'STOP_LIMIT' | 'MARKET' | 'LIMIT';
+  qty: number;
+  entryPrice: number;
+}): Record<string, unknown> {
+  const sideCode = params.side === 'BUY' ? 1 : -1;
+  const typeCode =
+    params.orderType === 'MARKET' ? 2 : params.orderType === 'LIMIT' ? 1 : 4; // 4 = Stop Limit (SL-L)
+
+  const limitPrice =
+    params.orderType === 'MARKET'
+      ? 0
+      : round2(
+          params.orderType === 'STOP_LIMIT'
+            ? params.side === 'BUY'
+              ? params.entryPrice * 1.0005
+              : params.entryPrice * 0.9995
+            : params.entryPrice
+        );
+
+  return {
+    symbol: params.fyersSymbol,
+    qty: params.qty,
+    type: typeCode,
+    side: sideCode,
+    productType: 'INTRADAY',
+    limitPrice,
+    stopPrice: params.orderType === 'STOP_LIMIT' ? round2(params.entryPrice) : 0,
+    validity: 'DAY',
+    disclosedQty: 0,
+    offlineOrder: false,
+  };
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '64kb' }));
+
+  app.get('/api/health', (_req: Request, res: Response) => {
+    const ist = getIstNowParts();
+    res.json({ ok: true, ist, marketOpen: ist.isMarketOpen });
+  });
+
+  app.get('/api/fyers/status', (_req: Request, res: Response) => {
+    const creds = getFyersCredentials();
+    res.json({
+      configured: Boolean(creds.clientId && creds.accessToken),
+      hasClientId: Boolean(creds.clientId),
+      hasAccessToken: Boolean(creds.accessToken),
+      hasSecretKey: Boolean(creds.secretKey),
+      clientIdMasked: maskId(creds.clientId),
+      redirectUri: creds.redirectUri,
+      envVars: ['FYERS_CLIENT_ID', 'FYERS_SECRET_KEY', 'FYERS_ACCESS_TOKEN', 'FYERS_REDIRECT_URI'],
+    });
+  });
+
+  app.get('/api/fyers/orders', (_req: Request, res: Response) => {
+    res.json({ orders: orderLedger });
+  });
+
+  const backtestDataCache = new Map<
+    BacktestTimeframe,
+    { expiresAt: number; sectors: MultiDayIndexSeries[]; stocks: MultiDaySymbolSeries[] }
+  >();
+  const BACKTEST_CACHE_MS = 15 * 60 * 1000;
+
+  async function fetchMultiDayYahoo(
+    symbol: string,
+    interval: '5m' | '60m',
+    range: '60d' | '1y'
+  ): Promise<Map<string, Candle[]> | null> {
+    if (!isAllowedYahooSymbol(symbol)) return null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const host = YAHOO_CHART_HOSTS[(attempt + Math.floor(Math.random() * 2)) % 2];
+      try {
+        const url = new URL(`${host}/v8/finance/chart/${encodeURIComponent(symbol)}`);
+        url.searchParams.set('interval', interval);
+        url.searchParams.set('range', range);
+        url.searchParams.set('includePrePost', 'false');
+
+        const resp = await fetch(url.toString(), {
+          headers: { 'User-Agent': 'Mozilla/5.0', Accept: 'application/json' },
+          signal: AbortSignal.timeout(12_000),
+        });
+        if (!resp.ok) continue;
+
+        const json = (await resp.json()) as {
+          chart?: {
+            result?: {
+              timestamp?: number[];
+              indicators?: {
+                quote?: {
+                  open?: (number | null)[];
+                  high?: (number | null)[];
+                  low?: (number | null)[];
+                  close?: (number | null)[];
+                  volume?: (number | null)[];
+                }[];
+              };
+            }[];
+          };
+        };
+
+        const result = json.chart?.result?.[0];
+        const ts = result?.timestamp;
+        const q = result?.indicators?.quote?.[0];
+        if (!ts || !q || ts.length === 0) return null;
+
+        const days = new Map<string, Candle[]>();
+        for (let i = 0; i < ts.length; i++) {
+          const o = q.open?.[i];
+          const h = q.high?.[i];
+          const l = q.low?.[i];
+          const c = q.close?.[i];
+          const v = q.volume?.[i] ?? 0;
+          if (o == null || h == null || l == null || c == null) continue;
+          const dt = formatIstDateAndHm(ts[i]);
+          if (dt.hm < '09:15' || dt.hm > '15:30') continue;
+
+          const candle: Candle = {
+            time: dt.hm,
+            open: round2(o),
+            high: round2(h),
+            low: round2(l),
+            close: round2(c),
+            volume: Math.max(0, Math.round(v)),
+          };
+          const list = days.get(dt.dateStr) ?? [];
+          list.push(candle);
+          days.set(dt.dateStr, list);
+        }
+
+        for (const [, list] of days.entries()) {
+          list.sort((a, b) => a.time.localeCompare(b.time));
+        }
+        return days;
+      } catch {
+        continue;
+      }
+    }
+    return null;
+  }
+
+  app.get('/api/backtest/run', async (req: Request, res: Response) => {
+    const tfRaw = String(req.query.timeframe ?? '1y_60m').trim().toLowerCase();
+    const timeframe: BacktestTimeframe = tfRaw === '60d_5m' ? '60d_5m' : '1y_60m';
+    const riskPerTrade = clampNumber(req.query.risk, DEFAULT_CONFIG.riskPerTrade, 100, 100_000);
+    const triggerBufferPct = clampNumber(req.query.buffer, DEFAULT_CONFIG.triggerBufferPct, 0, 0.5);
+    const maxMovePct = clampNumber(req.query.maxMove, DEFAULT_CONFIG.maxMovePct, 1, 15);
+    const maxReentries = Math.round(clampNumber(req.query.maxReentries, DEFAULT_CONFIG.maxReentries, 1, 3));
+    const emaPeriod = Math.round(clampNumber(req.query.emaPeriod, DEFAULT_CONFIG.emaPeriod, 5, 50));
+    const exitRaw = String(req.query.exitMode ?? 'both');
+    const exitMode: ExitMode = exitRaw === 'time' || exitRaw === 'ema10' ? exitRaw : 'both';
+    const segRaw = String(req.query.segment ?? 'ALL').toUpperCase();
+    const segmentFilter: 'ALL' | 'FNO' | 'CASH' =
+      segRaw === 'FNO' || segRaw === 'CASH' ? segRaw : 'ALL';
+    const includeCharges = String(req.query.charges ?? '1') !== '0';
+    const force = String(req.query.force ?? '') === '1';
+
+    let dataset = !force ? backtestDataCache.get(timeframe) : undefined;
+    let cached = false;
+
+    if (dataset && dataset.expiresAt > Date.now()) {
+      cached = true;
+    } else {
+      const interval = timeframe === '60d_5m' ? '5m' : '60m';
+      const range = timeframe === '60d_5m' ? '60d' : '1y';
+
+      const secRaw = await mapWithConcurrency(SECTOR_DEFINITIONS, 6, async (def) => {
+        const days = await fetchMultiDayYahoo(def.yahooSymbol, interval, range);
+        return days ? { name: def.name, yahooSymbol: def.yahooSymbol, days } : null;
+      });
+      const sectors = secRaw.filter((x): x is MultiDayIndexSeries => x !== null);
+
+      if (sectors.length < 2) {
+        res.status(503).json({
+          ok: false,
+          error: 'Unable to download historical NSE sector data from Yahoo Finance right now. Try again shortly.',
+        });
+        return;
+      }
+
+      const stockMeta: { symbol: string; segment: 'FNO' | 'CASH'; sectorName: string }[] = [];
+      const seen = new Set<string>();
+      for (const def of SECTOR_DEFINITIONS) {
+        for (const sym of def.foStocks.slice(0, 4)) {
+          if (!seen.has(sym)) {
+            seen.add(sym);
+            stockMeta.push({ symbol: sym, segment: 'FNO', sectorName: def.name });
+          }
+        }
+        for (const sym of def.cashStocks.slice(0, 2)) {
+          if (!seen.has(sym)) {
+            seen.add(sym);
+            stockMeta.push({ symbol: sym, segment: 'CASH', sectorName: def.name });
+          }
+        }
+      }
+
+      const stRaw = await mapWithConcurrency(stockMeta, 8, async (meta) => {
+        const days = await fetchMultiDayYahoo(meta.symbol, interval, range);
+        return days ? { ...meta, days } : null;
+      });
+      const stocks = stRaw.filter((x): x is MultiDaySymbolSeries => x !== null);
+
+      if (stocks.length === 0) {
+        res.status(503).json({
+          ok: false,
+          error: 'No historical NSE stock candles returned by Yahoo Finance.',
+        });
+        return;
+      }
+
+      dataset = {
+        expiresAt: Date.now() + BACKTEST_CACHE_MS,
+        sectors,
+        stocks,
+      };
+      backtestDataCache.set(timeframe, dataset);
+    }
+
+    const report = runHistoricalBacktest({
+      sectorSeries: dataset.sectors,
+      stockSeries: dataset.stocks,
+      options: {
+        timeframe,
+        riskPerTrade,
+        triggerBufferPct,
+        maxMovePct,
+        maxReentries,
+        emaPeriod,
+        exitMode,
+        segmentFilter,
+        includeCharges,
+      },
+      cached,
+    });
+
+    res.json(report);
+  });
+
+  app.get('/api/options/quote', async (req: Request, res: Response) => {
+    const ticker = String(req.query.ticker ?? '').trim().toUpperCase();
+    const spot = Number(req.query.spot);
+    const strike = Number(req.query.strike);
+    const optType = String(req.query.type ?? 'CE').trim().toUpperCase() === 'PE' ? 'PE' : 'CE';
+    const ivPct = clampNumber(req.query.iv, 30, 8, 120);
+
+    if (!ALL_ALLOWED_STOCK_SYMBOLS.has(ticker)) {
+      res.status(400).json({ ok: false, error: 'Ticker is not in the permitted NSE stock universe.' });
+      return;
+    }
+    if (!Number.isFinite(spot) || spot <= 0 || !Number.isFinite(strike) || strike <= 0) {
+      res.status(400).json({ ok: false, error: 'Spot and strike must be positive numbers.' });
+      return;
+    }
+
+    const creds = getFyersCredentials();
+    if (creds.clientId && creds.accessToken) {
+      try {
+        const fyersSym = toFyersSymbol(ticker);
+        const url = new URL('https://api-t1.fyers.in/data/options-chain-v3');
+        url.searchParams.set('symbol', fyersSym);
+        url.searchParams.set('strikecount', '5');
+        const fResp = await fetch(url.toString(), {
+          headers: { Authorization: `${creds.clientId}:${creds.accessToken}` },
+          signal: AbortSignal.timeout(8000),
+        });
+        if (fResp.ok) {
+          const json = (await fResp.json()) as {
+            data?: {
+              expiryData?: { date?: string }[];
+              optionsChain?: { strike_price?: number; option_type?: string; ltp?: number }[];
+            };
+          };
+          const chain = json.data?.optionsChain ?? [];
+          const hit = chain.find(
+            (row) =>
+              Math.abs(Number(row.strike_price) - strike) < 0.01 &&
+              String(row.option_type ?? '').toUpperCase() === optType &&
+              Number(row.ltp) > 0
+          );
+          if (hit) {
+            const est = estimateBlackScholesOption(spot, strike, optType, ivPct / 100);
+            res.json({
+              ok: true,
+              ticker,
+              strike,
+              optionType: optType,
+              premium: round2(Number(hit.ltp)),
+              delta: est.delta,
+              dteDays: est.dteDays,
+              expiryDate: json.data?.expiryData?.[0]?.date ?? est.expiryDate,
+              ivPct: est.ivPct,
+              source: 'fyers_live',
+            });
+            return;
+          }
+        }
+      } catch {
+        // Fall through to Black-Scholes estimate cleanly
+      }
+    }
+
+    const est = estimateBlackScholesOption(spot, strike, optType, ivPct / 100);
+    res.json({
+      ok: true,
+      ticker,
+      strike,
+      optionType: optType,
+      ...est,
+    });
+  });
+
+  app.post('/api/fyers/order', async (req: Request, res: Response) => {
+    const body = req.body as Record<string, unknown>;
+    const ticker = String(body.ticker ?? '').trim().toUpperCase();
+    const side = String(body.side ?? '').trim().toUpperCase();
+    const orderType = String(body.orderType ?? 'STOP_LIMIT').trim().toUpperCase();
+    const requestedMode = String(body.mode ?? 'paper').trim().toLowerCase() === 'live' ? 'live' : 'paper';
+    const qty = Math.round(Number(body.qty));
+    const entryPrice = Number(body.entryPrice);
+    const rawStopLoss = Number(body.stopLoss);
+    const rawTargetPrice = Number(body.targetPrice);
+
+    if (!ALL_ALLOWED_STOCK_SYMBOLS.has(ticker)) {
+      res.status(400).json({ ok: false, error: 'Ticker is not in the permitted NSE stock universe.' });
+      return;
+    }
+    if (side !== 'BUY' && side !== 'SELL') {
+      res.status(400).json({ ok: false, error: 'Order side must be BUY or SELL.' });
+      return;
+    }
+    if (orderType !== 'STOP_LIMIT' && orderType !== 'MARKET' && orderType !== 'LIMIT') {
+      res.status(400).json({ ok: false, error: 'Invalid order type.' });
+      return;
+    }
+    if (!Number.isInteger(qty) || qty < 1 || qty > 50_000) {
+      res.status(400).json({ ok: false, error: 'Quantity must be a positive integer.' });
+      return;
+    }
+    if (!Number.isFinite(entryPrice) || entryPrice <= 0) {
+      res.status(400).json({ ok: false, error: 'Entry price must be a positive number.' });
+      return;
+    }
+
+    let stopLoss = rawStopLoss;
+    let targetPrice = rawTargetPrice;
+    if (requestedMode === 'paper') {
+      if (!Number.isFinite(stopLoss) || stopLoss <= 0) {
+        stopLoss = round2(side === 'BUY' ? entryPrice * 0.995 : entryPrice * 1.005);
+      }
+      if (!Number.isFinite(targetPrice) || targetPrice <= 0) {
+        const dist = Math.abs(entryPrice - stopLoss);
+        targetPrice = round2(side === 'BUY' ? entryPrice + dist * 2 : Math.max(0.05, entryPrice - dist * 2));
+      }
+    } else if (![stopLoss, targetPrice].every((n) => Number.isFinite(n) && n > 0)) {
+      res.status(400).json({ ok: false, error: 'Entry, Stop Loss, and Target must be positive prices.' });
+      return;
+    }
+
+    const fingerprint = `${requestedMode}:${ticker}:${side}:${qty}:${round2(entryPrice)}`;
+    const lastSent = recentOrderFingerprints.get(fingerprint);
+    if (lastSent && Date.now() - lastSent < ORDER_DEDUP_MS) {
+      res.status(429).json({
+        ok: false,
+        error: 'Duplicate order blocked (15s safety cooldown active).',
+      });
+      return;
+    }
+    recentOrderFingerprints.set(fingerprint, Date.now());
+
+    const fyersSymbol = toFyersSymbol(ticker);
+    const fyersPayload = buildFyersOrderPayload({
+      fyersSymbol,
+      side,
+      orderType,
+      qty,
+      entryPrice,
+    });
+    const ist = getIstNowParts();
+
+    if (requestedMode === 'paper') {
+      const record: BrokerOrderRecord = {
+        id: `ORD-${Date.now().toString(36).toUpperCase()}`,
+        createdAtIst: `${ist.dateStr} ${ist.timeHms} IST`,
+        mode: 'paper',
+        ticker,
+        fyersSymbol,
+        side,
+        orderType,
+        qty,
+        entryPrice: round2(entryPrice),
+        stopLoss: round2(stopLoss),
+        targetPrice: round2(targetPrice),
+        status: 'PAPER_PLACED',
+        brokerOrderId: `SIM-${Math.floor(100000 + Math.random() * 899999)}`,
+        brokerMessage: 'Recorded in server paper ledger. Set Fyers env secrets to route live.',
+        fyersPayload,
+      };
+      orderLedger.unshift(record);
+      if (orderLedger.length > 100) orderLedger.length = 100;
+      res.json({ ok: true, order: record });
+      return;
+    }
+
+    const creds = getFyersCredentials();
+    if (!creds.clientId || !creds.accessToken) {
+      res.status(400).json({
+        ok: false,
+        error: 'Fyers credentials are not configured on the server. Add FYERS_CLIENT_ID and FYERS_ACCESS_TOKEN in server Secrets.',
+      });
+      return;
+    }
+
+    try {
+      const fyersResp = await fetch(`${FYERS_API_HOST}/api/v3/orders/sync`, {
+        method: 'POST',
+        headers: {
+          Authorization: `${creds.clientId}:${creds.accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(fyersPayload),
+      });
+      const data = (await fyersResp.json()) as { s?: string; id?: string; message?: string };
+      const succeeded = fyersResp.ok && data.s === 'ok';
+
+      const record: BrokerOrderRecord = {
+        id: `ORD-${Date.now().toString(36).toUpperCase()}`,
+        createdAtIst: `${ist.dateStr} ${ist.timeHms} IST`,
+        mode: 'live',
+        ticker,
+        fyersSymbol,
+        side,
+        orderType,
+        qty,
+        entryPrice: round2(entryPrice),
+        stopLoss: round2(stopLoss),
+        targetPrice: round2(targetPrice),
+        status: succeeded ? 'FYERS_SUBMITTED' : 'FYERS_FAILED',
+        brokerOrderId: data.id,
+        brokerMessage: data.message || (succeeded ? 'Submitted to Fyers API v3.' : 'Fyers rejected order.'),
+        fyersPayload,
+      };
+      orderLedger.unshift(record);
+      if (orderLedger.length > 100) orderLedger.length = 100;
+      res.status(succeeded ? 200 : 502).json({ ok: succeeded, order: record });
+    } catch {
+      res.status(502).json({
+        ok: false,
+        error: 'Unable to reach Fyers API v3 endpoint from server.',
+      });
+    }
+  });
+
+  app.get('/api/live/scan', async (req: Request, res: Response) => {
+    const cfg = sanitizeConfigFromQuery(req.query);
+    const force = String(req.query.force ?? '') === '1';
+    const cacheKey = JSON.stringify({
+      r: cfg.riskPerTrade,
+      b: cfg.triggerBufferPct,
+      m: cfg.maxMovePct,
+      re: cfg.maxReentries,
+      e: cfg.emaPeriod,
+      x: cfg.exitMode,
+      s: cfg.sectorOverride,
+      p: cfg.requestedProvider,
+      bm: cfg.biasMode,
+    });
+
+    if (!force) {
+      const hit = scanCache.get(cacheKey);
+      if (hit && hit.expiresAt > Date.now()) {
+        res.json({ ...hit.data, cached: true });
+        return;
+      }
+    }
+
+    const warnings: string[] = [];
+    const creds = getFyersCredentials();
+    const providerUsed: 'yfinance' | 'fyers' =
+      cfg.requestedProvider === 'fyers' && creds.clientId && creds.accessToken
+        ? 'fyers'
+        : 'yfinance';
+
+    if (cfg.requestedProvider === 'fyers' && providerUsed === 'yfinance') {
+      warnings.push(
+        'Fyers server secrets not set; scanning live NSE candles via yfinance fallback.'
+      );
+    }
+
+    // Step 1a: Fetch all 11 NSE Sectoral Indices
+    const sectorResults = await mapWithConcurrency(
+      SECTOR_DEFINITIONS,
+      6,
+      async (def) => ({ def, data: await fetchSessionSeries(def.yahooSymbol, providerUsed) })
+    );
+
+    const validSectors = sectorResults.filter((s) => s.data !== null);
+    if (validSectors.length === 0) {
+      res.status(503).json({
+        ok: false,
+        error:
+          'Live NSE data feed is temporarily unreachable from this server (Yahoo Finance / Fyers returned no intraday candles). Try Retry or test the strategy inside the Replay Desk.',
+      });
+      return;
+    }
+
+    // Step 1b: Fetch Nifty 50 breadth subset at 09:25 IST & live current close
+    const breadthResults = await mapWithConcurrency(
+      NIFTY_50_BREADTH_SYMBOLS,
+      8,
+      async (sym) => fetchSessionSeries(sym, providerUsed)
+    );
+    let advances0925 = 0;
+    let declines0925 = 0;
+    let unchanged0925 = 0;
+    let advancesLive = 0;
+    let declinesLive = 0;
+    let unchangedLive = 0;
+    let sumPct0925 = 0;
+    let sumPctLive = 0;
+    const breadthStocks: BreadthStockItem[] = [];
+
+    for (const item of breadthResults) {
+      if (!item) continue;
+      const p0925 = round2(item.pctChangeAt0925);
+      const pLive = round2(item.latestPctChange);
+      sumPct0925 += p0925;
+      sumPctLive += pLive;
+      if (p0925 > 0) advances0925 += 1;
+      else if (p0925 < 0) declines0925 += 1;
+      else unchanged0925 += 1;
+
+      if (pLive > 0) advancesLive += 1;
+      else if (pLive < 0) declinesLive += 1;
+      else unchangedLive += 1;
+
+      breadthStocks.push({
+        ticker: item.symbol,
+        pctChangeAt0925: p0925,
+        pctChangeLive: pLive,
+        currentPrice: round2(item.latestClose),
+      });
+    }
+
+    const breadthSample = breadthStocks.length;
+    const advances = advances0925;
+    const declines = declines0925;
+    const avgChange0925 = breadthSample > 0 ? round2(sumPct0925 / breadthSample) : 0;
+    const avgChangeLive = breadthSample > 0 ? round2(sumPctLive / breadthSample) : 0;
+    const adRatio0925 = declines0925 > 0 ? round2(advances0925 / declines0925) : null;
+    const adRatioLive = declinesLive > 0 ? round2(advancesLive / declinesLive) : null;
+
+    const bias0925: MarketBias =
+      advances0925 > declines0925 ? 'LONG' : declines0925 > advances0925 ? 'SHORT' : 'NEUTRAL';
+    const biasLive: MarketBias =
+      advancesLive > declinesLive ? 'LONG' : declinesLive > advancesLive ? 'SHORT' : 'NEUTRAL';
+
+    // Default ('live') follows real-time Advance/Decline ratio so bearish A/D produces PE/SHORT trades and bullish A/D produces CE/LONG trades
+    const fallbackBias0925: MarketBias = advances0925 > declines0925 ? 'LONG' : 'SHORT';
+    const bias: MarketBias =
+      cfg.biasMode === 'live'
+        ? biasLive !== 'NEUTRAL'
+          ? biasLive
+          : fallbackBias0925
+        : fallbackBias0925;
+    const optionBias: 'CE' | 'PE' = bias === 'SHORT' ? 'PE' : 'CE';
+
+    const advShareLive = breadthSample > 0 ? advancesLive / breadthSample : 0.5;
+    const decShareLive = breadthSample > 0 ? declinesLive / breadthSample : 0.5;
+    const netDiff0925 = advances0925 - declines0925;
+    const netDiffLive = advancesLive - declinesLive;
+
+    let directionLabel: MarketDirectionLabel = 'Neutral / Choppy';
+    if (advShareLive >= 0.65) directionLabel = 'Strong Bullish';
+    else if (advShareLive >= 0.54 && netDiffLive > 0) directionLabel = 'Mild Bullish';
+    else if (decShareLive >= 0.65) directionLabel = 'Strong Bearish';
+    else if (decShareLive >= 0.54 && netDiffLive < 0) directionLabel = 'Mild Bearish';
+
+    let shiftStatus: BreadthShiftStatus = 'Sideways';
+    if (bias0925 === 'LONG' && biasLive === 'SHORT') {
+      shiftStatus = 'Reversing to Bearish';
+    } else if (bias0925 === 'SHORT' && biasLive === 'LONG') {
+      shiftStatus = 'Reversing to Bullish';
+    } else if (biasLive === 'LONG' && netDiffLive >= netDiff0925 + 3) {
+      shiftStatus = 'Strengthening Bullish';
+    } else if (biasLive === 'SHORT' && netDiffLive <= netDiff0925 - 3) {
+      shiftStatus = 'Strengthening Bearish';
+    } else if (biasLive === bias0925 && biasLive !== 'NEUTRAL') {
+      shiftStatus = 'Holding Trend';
+    }
+
+    const advPctRounded = breadthSample > 0 ? Math.round(advShareLive * 100) : 0;
+    const decPctRounded = breadthSample > 0 ? Math.round(decShareLive * 100) : 0;
+    let guidance = `Breadth is evenly split — active side: ${optionBias} / ${bias}. Stay selective for volume breakouts.`;
+    if (cfg.biasMode === 'live') {
+      if (bias === 'SHORT') {
+        guidance = `Live A/D ratio favors sellers (${declinesLive} down vs ${advancesLive} up, ${decPctRounded}% declining) — scanner switched to PE / SHORT setups in the weakest 2 sectors.`;
+      } else {
+        guidance = `Live A/D ratio favors buyers (${advancesLive} up vs ${declinesLive} down, ${advPctRounded}% advancing) — scanner switched to CE / LONG setups in the strongest 2 sectors.`;
+      }
+    } else if (shiftStatus === 'Reversing to Bearish') {
+      guidance = `09:25 lock is LONG (CE), but live sellers now lead (${declinesLive} down vs ${advancesLive} up). Switch to Live A/D mode for PE / SHORT setups.`;
+    } else if (shiftStatus === 'Reversing to Bullish') {
+      guidance = `09:25 lock is SHORT (PE), but live buyers now lead (${advancesLive} up vs ${declinesLive} down). Switch to Live A/D mode for CE / LONG setups.`;
+    } else if (directionLabel === 'Strong Bullish') {
+      guidance = `Buyers control ${advPctRounded}% of tracked Nifty heavyweights — strong tailwind for CE / LONG setups.`;
+    } else if (directionLabel === 'Strong Bearish') {
+      guidance = `Sellers control ${decPctRounded}% of tracked Nifty heavyweights — strong tailwind for PE / SHORT setups.`;
+    }
+
+    breadthStocks.sort((a, b) => b.pctChangeLive - a.pctChangeLive);
+    const breadth: MarketBreadth = {
+      sampleSize: breadthSample,
+      advances0925,
+      declines0925,
+      unchanged0925,
+      advancesLive,
+      declinesLive,
+      unchangedLive,
+      adRatio0925,
+      adRatioLive,
+      avgChange0925,
+      avgChangeLive,
+      bias0925,
+      biasLive,
+      directionLabel,
+      shiftStatus,
+      guidance,
+      topGainers: breadthStocks.filter((s) => s.pctChangeLive > 0).slice(0, 6),
+      topLosers: [...breadthStocks].reverse().filter((s) => s.pctChangeLive < 0).slice(0, 6),
+      stocks: breadthStocks,
+    };
+
+    const sectorRankings: SectorInfo[] = validSectors.map(({ def, data }) => ({
+      name: def.name,
+      indexSymbol: def.yahooSymbol,
+      changePct: cfg.biasMode === 'live' ? data!.latestPctChange : data!.pctChangeAt0925,
+      advances: 0,
+      declines: 0,
+    }));
+
+    sectorRankings.sort((a, b) =>
+      bias === 'LONG' ? b.changePct - a.changePct : a.changePct - b.changePct
+    );
+
+    const chosenSectorDefs = cfg.sectorOverride
+      ? [SECTOR_DEFINITIONS.find((d) => d.name === cfg.sectorOverride)].filter(
+          (d): d is (typeof SECTOR_DEFINITIONS)[number] => Boolean(d)
+        )
+      : sectorRankings
+          .slice(0, 2)
+          .map((r) => SECTOR_DEFINITIONS.find((d) => d.name === r.name))
+          .filter((d): d is (typeof SECTOR_DEFINITIONS)[number] => Boolean(d));
+
+    if (chosenSectorDefs.length === 0) {
+      chosenSectorDefs.push(SECTOR_DEFINITIONS[0]);
+    }
+
+    const chosenSectorInfo =
+      sectorRankings.find((s) => s.name === chosenSectorDefs[0].name) ?? sectorRankings[0];
+
+    const selectedSectors = chosenSectorDefs.map((def) => {
+      const info = sectorRankings.find((s) => s.name === def.name);
+      return { name: def.name, changePct: info?.changePct ?? 0 };
+    });
+
+    // Step 1c: Collect bifurcated F&O Intraday + Stock Intraday (Cash) across Top 2 sectors
+    const symbolMeta = new Map<string, { segment: 'FNO' | 'CASH'; sectorName: string }>();
+    for (const def of chosenSectorDefs) {
+      for (const sym of def.foStocks) {
+        if (!symbolMeta.has(sym)) {
+          symbolMeta.set(sym, { segment: 'FNO', sectorName: def.name });
+        }
+      }
+      for (const sym of def.cashStocks) {
+        if (!symbolMeta.has(sym)) {
+          symbolMeta.set(sym, { segment: 'CASH', sectorName: def.name });
+        }
+      }
+    }
+
+    const targetSymbols = Array.from(symbolMeta.keys());
+    const stockSeriesRaw = await mapWithConcurrency(
+      targetSymbols,
+      5,
+      async (sym) => fetchSessionSeries(sym, providerUsed)
+    );
+    const validStocks = stockSeriesRaw.filter((s): s is RawSessionSeries => s !== null);
+
+    if (validStocks.length === 0) {
+      res.status(503).json({
+        ok: false,
+        error: `No intraday 5m candles returned for stocks in ${chosenSectorDefs.map((d) => d.name).join(' & ')}.`,
+      });
+      return;
+    }
+
+    const sessionDate = validStocks[0].sessionDate;
+    const snapshots: TradeSnapshot[] = validStocks.map((series) => {
+      const meta = symbolMeta.get(series.symbol);
+      const fixture: StockFixture = {
+        ticker: series.symbol,
+        company: series.symbol.replace(/\.NS$/i, ''),
+        prevClose: series.prevClose,
+        pctChangeAt0925: series.pctChangeAt0925,
+        candles: series.candles,
+      };
+      const evaluated = evaluateStockReplay(fixture, bias, cfg, series.candles.length - 1);
+      return {
+        ...evaluated,
+        segment: meta?.segment ?? getStockSegment(series.symbol),
+        sectorName: meta?.sectorName ?? chosenSectorDefs[0].name,
+      };
+    });
+
+    // Prioritize Top Losers (SHORT/PE) or Top Gainers (LONG/CE) inside selected sectors
+    snapshots.sort((a, b) => {
+      const aPct = cfg.biasMode === 'live' ? a.pctChange : a.pctChangeAt0925;
+      const bPct = cfg.biasMode === 'live' ? b.pctChange : b.pctChangeAt0925;
+      return bias === 'LONG' ? bPct - aPct : aPct - bPct;
+    });
+
+    const alerts: TradeAlert[] = snapshots
+      .flatMap((snap) => buildAlertsFromSnapshot(snap, bias, sessionDate))
+      .sort((a, b) => {
+        const tCmp = b.time.localeCompare(a.time);
+        if (tCmp !== 0) return tCmp;
+        const prio: Record<AlertKind, number> = {
+          ENTRY_TRIGGERED: 0,
+          LOWEST_VOL_SIGNAL: 1,
+          ORDER_TRAILED: 2,
+          TARGET_1_2_BOOKED: 3,
+          SL_HIT: 4,
+          LOCKED_MAX_SL: 5,
+          EXIT_EMA10: 6,
+          EXIT_TIME: 7,
+        };
+        return prio[a.kind] - prio[b.kind];
+      });
+
+    void maybeSendTelegramAlerts(alerts);
+
+    const ist = getIstNowParts();
+    const isTodaySession = sessionDate === ist.dateStr;
+    const marketStatusLabel =
+      ist.isMarketOpen && isTodaySession
+        ? `LIVE MARKET · ${ist.timeHms} IST`
+        : `LATEST SESSION (${sessionDate}) · MARKET CLOSED`;
+
+    const payload: LiveScanResponse = {
+      ok: true,
+      providerUsed,
+      sessionDate,
+      fetchedAtIst: `${ist.dateStr} ${ist.timeHms} IST`,
+      isMarketOpen: ist.isMarketOpen && isTodaySession,
+      marketStatusLabel,
+      niftyAdvances: advances,
+      niftyDeclines: declines,
+      breadthSampleSize: breadthSample,
+      breadth,
+      bias,
+      biasMode: cfg.biasMode,
+      optionBias,
+      selectedSector: chosenSectorDefs.map((d) => d.name).join(' + '),
+      selectedSectors,
+      sectorChangePct: chosenSectorInfo.changePct,
+      sectorRankings,
+      snapshots,
+      alerts,
+      warnings,
+      cached: false,
+    };
+
+    scanCache.set(cacheKey, { data: payload, expiresAt: Date.now() + SCAN_CACHE_MS });
+    res.json(payload);
+  });
+
+  if (process.env.NODE_ENV === 'production') {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req: Request, res: Response) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  } else {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`NSE Live Algo Screener running on http://0.0.0.0:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
