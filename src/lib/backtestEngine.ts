@@ -1,4 +1,4 @@
-import {
+import type {
   BacktestBreakdownRow,
   BacktestEquityPoint,
   BacktestMonthlyRow,
@@ -8,8 +8,8 @@ import {
   Candle,
   ExitMode,
   MarketBias,
-} from '../types/strategy';
-import { INTRADAY_MARGIN_FACTOR } from './optionPricing';
+} from '../types/strategy.js';
+import { INTRADAY_MARGIN_FACTOR } from './optionPricing.js';
 
 export interface MultiDaySymbolSeries {
   symbol: string;

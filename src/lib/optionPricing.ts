@@ -1,4 +1,4 @@
-import { cleanTickerName } from './atmStrike';
+import { cleanTickerName } from './atmStrike.js';
 
 // Standard approximate NSE F&O contract lot sizes (used with editable override in UI)
 const KNOWN_LOT_SIZES: Record<string, number> = {

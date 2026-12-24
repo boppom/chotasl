@@ -1,4 +1,4 @@
-import {
+import type {
   ActiveSignal,
   Candle,
   EvaluatedCandle,
@@ -10,7 +10,7 @@ import {
   StrategyConfig,
   TradeSnapshot,
   TradeStatus,
-} from '../types/strategy';
+} from '../types/strategy.js';
 
 const NOISE_TIMES = new Set(['09:15', '09:20', '09:25']);
 

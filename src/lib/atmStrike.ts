@@ -1,4 +1,4 @@
-import { MarketBias } from '../types/strategy';
+import type { MarketBias } from '../types/strategy.js';
 
 // Standard NSE F&O strike step intervals (override known liquid tickers first)
 const KNOWN_STRIKE_STEPS: Record<string, number> = {

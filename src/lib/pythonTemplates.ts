@@ -1,4 +1,4 @@
-import { PythonFileKey, StrategyConfig } from '../types/strategy';
+import type { PythonFileKey, StrategyConfig } from '../types/strategy.js';
 
 export function buildCliCommand(config: StrategyConfig): string {
   const parts = [

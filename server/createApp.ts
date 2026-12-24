@@ -7,34 +7,34 @@ import {
   getIstNowParts,
   getStockSegment,
   toFyersSymbol,
-} from '../src/lib/nseUniverse';
+} from '../src/lib/nseUniverse.js';
 import {
-  MultiDayIndexSeries,
-  MultiDaySymbolSeries,
+  type MultiDayIndexSeries,
+  type MultiDaySymbolSeries,
   runHistoricalBacktest,
-} from '../src/lib/backtestEngine';
-import { estimateBlackScholesOption } from '../src/lib/optionPricing';
-import { evaluateStockReplay } from '../src/lib/replayEngine';
+} from '../src/lib/backtestEngine.js';
+import { estimateBlackScholesOption } from '../src/lib/optionPricing.js';
+import { evaluateStockReplay } from '../src/lib/replayEngine.js';
 import {
-  AlertKind,
-  BacktestTimeframe,
-  BiasMode,
-  BreadthShiftStatus,
-  BreadthStockItem,
-  BrokerOrderRecord,
-  Candle,
+  type AlertKind,
+  type BacktestTimeframe,
+  type BiasMode,
+  type BreadthShiftStatus,
+  type BreadthStockItem,
+  type BrokerOrderRecord,
+  type Candle,
   DEFAULT_CONFIG,
-  ExitMode,
-  LiveScanResponse,
-  MarketBias,
-  MarketBreadth,
-  MarketDirectionLabel,
-  SectorInfo,
-  StockFixture,
-  StrategyConfig,
-  TradeAlert,
-  TradeSnapshot,
-} from '../src/types/strategy';
+  type ExitMode,
+  type LiveScanResponse,
+  type MarketBias,
+  type MarketBreadth,
+  type MarketDirectionLabel,
+  type SectorInfo,
+  type StockFixture,
+  type StrategyConfig,
+  type TradeAlert,
+  type TradeSnapshot,
+} from '../src/types/strategy.js';
 
 
 const YAHOO_CHART_HOSTS = [
