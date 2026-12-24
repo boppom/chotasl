@@ -138,10 +138,20 @@ export default function App() {
         if (force) params.set('force', '1');
 
         const resp = await fetch(`/api/live/scan?${params.toString()}`);
-        const json = (await resp.json()) as LiveScanResponse & { error?: string };
+        const rawText = await resp.text();
+        let json: (LiveScanResponse & { error?: string }) | null = null;
+        try {
+          json = JSON.parse(rawText) as LiveScanResponse & { error?: string };
+        } catch {
+          const ct = resp.headers.get('content-type') || 'unknown';
+          setScanError(
+            `Scanner API returned HTTP ${resp.status} (${ct}) instead of JSON. Check that /api/live/scan is deployed.`
+          );
+          return;
+        }
 
         if (!resp.ok || !json.ok) {
-          setScanError(json.error || 'Unable to fetch live NSE intraday candles.');
+          setScanError(json.error || `Unable to fetch live NSE intraday candles (HTTP ${resp.status}).`);
           return;
         }
 

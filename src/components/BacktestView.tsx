@@ -45,9 +45,19 @@ export function BacktestView({ config }: BacktestViewProps) {
         });
         if (force) params.set('force', '1');
         const resp = await fetch(`/api/backtest/run?${params.toString()}`);
-        const json = (await resp.json()) as BacktestReport & { error?: string };
+        const rawText = await resp.text();
+        let json: (BacktestReport & { error?: string }) | null = null;
+        try {
+          json = JSON.parse(rawText) as BacktestReport & { error?: string };
+        } catch {
+          const ct = resp.headers.get('content-type') || 'unknown';
+          setError(
+            `Backtest API returned HTTP ${resp.status} (${ct}) instead of JSON. Check that /api/backtest/run is deployed.`
+          );
+          return;
+        }
         if (!resp.ok || !json.ok) {
-          setError(json.error || 'Backtest failed to run.');
+          setError(json.error || `Backtest failed to run (HTTP ${resp.status}).`);
           return;
         }
         setReport(json);
