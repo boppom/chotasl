@@ -2,10 +2,10 @@ import { useEffect, useMemo, useState } from 'react';
 import { Calculator, Check, Copy } from 'lucide-react';
 import {
   cleanTickerName,
+  computeAtmStrike,
   copyToClipboard,
   formatOptionCopyText,
   formatStrikeLabel,
-  getStrikeChoices,
 } from '../lib/atmStrike';
 import {
   estimateBlackScholesOption,
@@ -15,7 +15,17 @@ import {
   getEstimatedLotSize,
   getOptionCapitalMetrics,
 } from '../lib/optionPricing';
-import { MarketBias } from '../types/strategy';
+import { MarketBias, TradeStatus } from '../types/strategy';
+
+export interface ActiveOptionState {
+  atmStrike: number;
+  optionType: 'CE' | 'PE';
+  premium: number;
+  delta: number;
+  ivPct: number;
+  usingCustomPremium: boolean;
+  source: 'fyers_live' | 'bs_estimate';
+}
 
 interface OptionCapitalCalculatorProps {
   ticker: string;
@@ -26,6 +36,12 @@ interface OptionCapitalCalculatorProps {
   equityQty: number;
   bias: MarketBias;
   isFno: boolean;
+  status: TradeStatus;
+  bookedHalf: boolean;
+  realizedPnl: number;
+  qtyInitial: number;
+  qtyRemaining: number;
+  onOptionStateChange?: (state: ActiveOptionState) => void;
 }
 
 export function OptionCapitalCalculator({
@@ -37,14 +53,20 @@ export function OptionCapitalCalculator({
   equityQty,
   bias,
   isFno,
+  status,
+  bookedHalf,
+  realizedPnl,
+  qtyInitial,
+  qtyRemaining,
+  onOptionStateChange,
 }: OptionCapitalCalculatorProps) {
-  const choices = useMemo(
-    () => getStrikeChoices(ticker, spotPrice, bias),
-    [ticker, spotPrice, bias]
+  const defaultOptionType: 'CE' | 'PE' = bias === 'SHORT' ? 'PE' : 'CE';
+  const atmStrike = useMemo(
+    () => computeAtmStrike(ticker, entryPrice > 0 ? entryPrice : spotPrice),
+    [ticker, entryPrice, spotPrice]
   );
 
-  const [selectedStrike, setSelectedStrike] = useState<number>(choices.atm);
-  const [optionType, setOptionType] = useState<'CE' | 'PE'>(choices.defaultOptionType);
+  const [optionType, setOptionType] = useState<'CE' | 'PE'>(defaultOptionType);
   const [lots, setLots] = useState<number>(1);
   const [lotSize, setLotSize] = useState<number>(() => getEstimatedLotSize(ticker, spotPrice));
   const [ivPct, setIvPct] = useState<number>(30);
@@ -59,24 +81,23 @@ export function OptionCapitalCalculator({
   } | null>(null);
   const [copiedContract, setCopiedContract] = useState(false);
 
-  // Sync strike/side when switching stocks or when bias flips
+  // Sync side/lot size when switching stocks or when bias flips
   useEffect(() => {
-    setSelectedStrike(choices.atm);
-    setOptionType(choices.defaultOptionType);
+    setOptionType(defaultOptionType);
     setLotSize(getEstimatedLotSize(ticker, spotPrice));
     setCustomPremium('');
     setLots(1);
     setServerQuote(null);
-  }, [ticker, choices.atm, choices.defaultOptionType, spotPrice]);
+  }, [ticker, defaultOptionType, spotPrice]);
 
-  // Query backend /api/options/quote (returns live Fyers premium when configured, or Black-Scholes estimate from live spot)
+  // Query backend /api/options/quote for the auto-selected ATM strike
   useEffect(() => {
-    if (!isFno || spotPrice <= 0 || selectedStrike <= 0) return;
+    if (!isFno || spotPrice <= 0 || atmStrike <= 0) return;
     let cancelled = false;
     const params = new URLSearchParams({
       ticker,
       spot: String(spotPrice),
-      strike: String(selectedStrike),
+      strike: String(atmStrike),
       type: optionType,
       iv: String(ivPct),
     });
@@ -100,17 +121,40 @@ export function OptionCapitalCalculator({
     return () => {
       cancelled = true;
     };
-  }, [isFno, ticker, spotPrice, selectedStrike, optionType, ivPct]);
+  }, [isFno, ticker, spotPrice, atmStrike, optionType, ivPct]);
 
   const localEstimate = useMemo(
-    () => estimateBlackScholesOption(spotPrice, selectedStrike, optionType, ivPct / 100),
-    [spotPrice, selectedStrike, optionType, ivPct]
+    () => estimateBlackScholesOption(spotPrice, atmStrike, optionType, ivPct / 100),
+    [spotPrice, atmStrike, optionType, ivPct]
   );
 
   const activeEstimate = serverQuote ?? localEstimate;
   const parsedCustom = customPremium.trim() === '' ? NaN : Number(customPremium);
   const usingCustomPremium = Number.isFinite(parsedCustom) && parsedCustom > 0;
   const activePremium = usingCustomPremium ? parsedCustom : activeEstimate.premium;
+
+  useEffect(() => {
+    if (!isFno || !onOptionStateChange) return;
+    onOptionStateChange({
+      atmStrike,
+      optionType,
+      premium: activePremium,
+      delta: activeEstimate.delta,
+      ivPct,
+      usingCustomPremium,
+      source: activeEstimate.source,
+    });
+  }, [
+    isFno,
+    onOptionStateChange,
+    atmStrike,
+    optionType,
+    activePremium,
+    activeEstimate.delta,
+    activeEstimate.source,
+    ivPct,
+    usingCustomPremium,
+  ]);
 
   const equityMetrics = useMemo(
     () => getEquityCapitalMetrics(entryPrice, stopLoss, targetPrice, equityQty),
@@ -130,7 +174,35 @@ export function OptionCapitalCalculator({
     [activePremium, activeEstimate.delta, lotSize, lots, equityMetrics.slPoints, equityMetrics.targetPoints]
   );
 
-  const optionLabel = formatOptionCopyText(ticker, selectedStrike, optionType);
+  const isLong = bias === 'LONG';
+  const eqTarget1Price = isLong
+    ? entryPrice + equityMetrics.target1Points
+    : Math.max(0.05, entryPrice - equityMetrics.target1Points);
+  const eqTarget2Price = isLong
+    ? entryPrice + equityMetrics.targetPoints
+    : Math.max(0.05, entryPrice - equityMetrics.targetPoints);
+
+  // Actual booked amount (equity) & estimated equivalent booked amount (option)
+  const bookedEquityPct =
+    equityMetrics.marginCapital > 0 ? (realizedPnl / equityMetrics.marginCapital) * 100 : 0;
+  const bookedQtyCount = bookedHalf ? Math.max(0, qtyInitial - qtyRemaining) : 0;
+  const isClosedSl = status === 'SL HIT' || status === 'LOCKED (MAX SL)';
+  const isClosedExit = status === 'EXITED (TIME)' || status === 'EXITED (EMA10)';
+
+  const optionBookedAmt = useMemo(() => {
+    if (bookedHalf) return optionMetrics.estHalfBookAmt;
+    if (isClosedSl) return -optionMetrics.estLossAmt;
+    if (isClosedExit && equityMetrics.lossAmt > 0) {
+      const rMultiple = realizedPnl / equityMetrics.lossAmt;
+      return rMultiple * optionMetrics.estLossAmt;
+    }
+    return 0;
+  }, [bookedHalf, isClosedSl, isClosedExit, realizedPnl, equityMetrics.lossAmt, optionMetrics.estHalfBookAmt, optionMetrics.estLossAmt]);
+
+  const optionBookedPct =
+    optionMetrics.capitalRequired > 0 ? (optionBookedAmt / optionMetrics.capitalRequired) * 100 : 0;
+
+  const optionLabel = formatOptionCopyText(ticker, atmStrike, optionType);
   const handleCopyContract = async () => {
     await copyToClipboard(optionLabel);
     setCopiedContract(true);
@@ -138,14 +210,14 @@ export function OptionCapitalCalculator({
   };
 
   return (
-    <section className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-4">
+    <section className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-5">
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-800">
         <div className="flex items-center gap-2">
           <Calculator className="w-4 h-4 text-blue-700 dark:text-sky-400 shrink-0" aria-hidden="true" />
           <h2 className="text-sm font-bold text-slate-900 dark:text-white">
             {isFno
-              ? 'Option Price, Capital Required & % Returns'
-              : 'Capital Required & % Returns (Intraday Equity)'}
+              ? 'Option Price, Capital, Targets & SL Breakdown'
+              : 'Capital, Targets & SL Breakdown (Intraday Equity)'}
           </h2>
         </div>
         {isFno && (
@@ -159,113 +231,125 @@ export function OptionCapitalCalculator({
         )}
       </div>
 
-      {/* Equity Intraday Capital & % Row (shown for both Cash and F&O comparison) */}
-      <div className="space-y-2">
-        <div className="text-[11px] font-semibold text-slate-600 dark:text-slate-400">
-          {isFno
-            ? `Equity Futures/Cash Trade (${equityMetrics.qty} qty · 5x MIS Intraday)`
-            : `Stock Intraday Trade (${equityMetrics.qty} qty · 5x MIS Intraday)`}
+      {/* Equity Intraday P&L Breakdown: Capital, Target 1, Target 2, Booked, SL Hit */}
+      <div className="space-y-2.5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
+            {isFno
+              ? `Equity Intraday Plan (${equityMetrics.qty} qty · 5x MIS Margin ${formatInr(equityMetrics.marginCapital)})`
+              : `Stock Intraday Plan (${equityMetrics.qty} qty · 5x MIS Margin ${formatInr(equityMetrics.marginCapital)})`}
+          </div>
+          <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+            Full value: {formatInr(equityMetrics.fullCapital)}
+          </span>
         </div>
+
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 space-y-0.5">
-            <div className="text-[11px] text-slate-500 dark:text-slate-400">
-              Capital Required (5x Margin)
+          <div className="p-3.5 rounded-xl bg-emerald-50/40 dark:bg-emerald-950/15 border border-emerald-200/70 dark:border-emerald-900/50 space-y-0.5">
+            <div className="text-[11px] text-slate-600 dark:text-slate-400">
+              Target 1 (1:1 R:R)
             </div>
-            <div className="text-base font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-              {formatInr(equityMetrics.marginCapital)}
+            <div className="text-base font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+              +{formatInr(equityMetrics.target1ProfitAmt)}{' '}
+              <span className="text-xs">(+{formatPct(equityMetrics.target1PctOnMargin)})</span>
             </div>
             <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              Full value: {formatInr(equityMetrics.fullCapital)}
+              At ₹{eqTarget1Price.toFixed(2)} (+{formatPct(equityMetrics.stockTarget1MovePct)} move)
             </div>
           </div>
 
-          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 space-y-0.5">
-            <div className="text-[11px] text-slate-500 dark:text-slate-400">
-              Max Loss at SL
-            </div>
-            <div className="text-base font-bold font-mono tabular-nums text-red-700 dark:text-red-400">
-              -{formatInr(equityMetrics.lossAmt)}{' '}
-              <span className="text-xs">
-                (-{formatPct(equityMetrics.lossPctOnMargin)})
-              </span>
-            </div>
-            <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              On full: -{formatPct(equityMetrics.lossPctOnFull)} · Move -{formatPct(equityMetrics.stockSlMovePct)}
-            </div>
-          </div>
-
-          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 space-y-0.5">
-            <div className="text-[11px] text-slate-500 dark:text-slate-400">
-              Profit at 1:2 Target (Full)
+          <div className="p-3.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-200 dark:border-emerald-800/70 space-y-0.5">
+            <div className="text-[11px] text-slate-600 dark:text-slate-400">
+              Target 2 (1:2 R:R · Full)
             </div>
             <div className="text-base font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
               +{formatInr(equityMetrics.profitAmt)}{' '}
-              <span className="text-xs">
-                (+{formatPct(equityMetrics.profitPctOnMargin)})
-              </span>
+              <span className="text-xs">(+{formatPct(equityMetrics.profitPctOnMargin)})</span>
             </div>
             <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              On full: +{formatPct(equityMetrics.profitPctOnFull)} · Move +{formatPct(equityMetrics.stockTargetMovePct)}
+              At ₹{eqTarget2Price.toFixed(2)} · 50% = +{formatInr(equityMetrics.halfBookProfitAmt)}
             </div>
           </div>
 
-          <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200/80 dark:border-slate-800 space-y-0.5">
-            <div className="text-[11px] text-slate-500 dark:text-slate-400">
-              50% Booked at 1:2
+          <div className="p-3.5 rounded-xl bg-blue-50/60 dark:bg-blue-950/20 border border-blue-200/80 dark:border-blue-900/60 space-y-0.5">
+            <div className="text-[11px] text-slate-600 dark:text-slate-400">
+              Booked So Far
             </div>
-            <div className="text-base font-bold font-mono tabular-nums text-blue-700 dark:text-sky-400">
-              +{formatInr(equityMetrics.halfBookProfitAmt)}{' '}
+            <div
+              className={`text-base font-bold font-mono tabular-nums ${
+                realizedPnl > 0
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : realizedPnl < 0
+                  ? 'text-red-700 dark:text-red-400'
+                  : 'text-slate-900 dark:text-white'
+              }`}
+            >
+              {realizedPnl > 0 ? '+' : ''}
+              {formatInr(realizedPnl)}{' '}
               <span className="text-xs">
-                (+{formatPct(equityMetrics.halfBookPctOnMargin)})
+                ({realizedPnl > 0 ? '+' : ''}
+                {formatPct(bookedEquityPct)})
               </span>
             </div>
-            <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
-              Rest 50% SL moves to Cost (0%)
+            <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+              {bookedHalf
+                ? `50% (${bookedQtyCount} qty) booked · Rest SL Cost`
+                : isClosedSl
+                ? 'Stopped out at SL'
+                : isClosedExit
+                ? `Closed (${status})`
+                : `At T2 book 50% (+${formatInr(equityMetrics.halfBookProfitAmt)})`}
+            </div>
+          </div>
+
+          <div className="p-3.5 rounded-xl bg-red-50/50 dark:bg-red-950/20 border border-red-200/80 dark:border-red-900/50 space-y-0.5">
+            <div className="text-[11px] text-slate-600 dark:text-slate-400">
+              If SL Hit
+            </div>
+            <div className="text-base font-bold font-mono tabular-nums text-red-700 dark:text-red-400">
+              -{formatInr(equityMetrics.lossAmt)}{' '}
+              <span className="text-xs">(-{formatPct(equityMetrics.lossPctOnMargin)})</span>
+            </div>
+            <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+              {bookedHalf
+                ? 'Remaining SL at Cost (₹0)'
+                : `At ₹${stopLoss.toFixed(2)} (-${formatPct(equityMetrics.stockSlMovePct)} move)`}
             </div>
           </div>
         </div>
       </div>
 
-      {/* F&O Option Buying Price, Lot Capital & % Return Section */}
+      {/* F&O Option Buying Calculator (Auto ATM Strike — no strike filter) */}
       {isFno && (
-        <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+        <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="text-[11px] font-semibold text-slate-700 dark:text-slate-300">
-              Option Buying Calculator ({cleanTickerName(ticker)} {formatStrikeLabel(selectedStrike)} {optionType} · Δ {activeEstimate.delta.toFixed(2)})
+            <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+              Option Buying Calculator ·{' '}
+              <span className="font-mono font-bold text-blue-800 dark:text-sky-300">
+                {cleanTickerName(ticker)} {formatStrikeLabel(atmStrike)} {optionType}
+              </span>
+              <span className="font-mono font-normal text-slate-500 dark:text-slate-400">
+                {' '}
+                · ATM · Δ {activeEstimate.delta.toFixed(2)}
+              </span>
             </div>
 
             <button
               type="button"
               onClick={handleCopyContract}
-              className="min-h-[32px] inline-flex items-center gap-1 px-2.5 text-[11px] font-mono font-semibold rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-sky-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-colors"
+              className="min-h-[36px] inline-flex items-center gap-1.5 px-3 text-xs font-mono font-semibold rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-sky-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-colors"
             >
               {copiedContract ? (
-                <Check className="w-3 h-3" aria-hidden="true" />
+                <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
               ) : (
-                <Copy className="w-3 h-3" aria-hidden="true" />
+                <Copy className="w-3.5 h-3.5" aria-hidden="true" />
               )}
-              {copiedContract ? 'Copied!' : `Copy ${optionLabel}`}
+              {copiedContract ? 'Copied Strike!' : `Copy ${optionLabel}`}
             </button>
           </div>
 
-          {/* Interactive Controls: Strike, CE/PE, Broker LTP Override, Lot Size, Lots, IV */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs">
-            <label className="space-y-1">
-              <span className="block text-[10px] text-slate-500 dark:text-slate-400">Strike</span>
-              <select
-                value={selectedStrike}
-                onChange={(e) => setSelectedStrike(Number(e.target.value))}
-                className="w-full min-h-[38px] px-2 font-mono tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white"
-              >
-                {choices.strikes.map((st) => (
-                  <option key={st} value={st}>
-                    {formatStrikeLabel(st)}
-                    {st === choices.atm ? ' ATM' : ''}
-                  </option>
-                ))}
-              </select>
-            </label>
-
+          {/* Clean Controls (Strike filter removed — locked to ATM) */}
+          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 text-xs">
             <div className="space-y-1">
               <span className="block text-[10px] text-slate-500 dark:text-slate-400">Side</span>
               <div className="grid grid-cols-2 gap-1 p-0.5 min-h-[38px] rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-300 dark:border-slate-700">
@@ -339,11 +423,11 @@ export function OptionCapitalCalculator({
             </label>
           </div>
 
-          {/* Option Output Cards */}
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          {/* Option Entry & Capital Summary Strip */}
+          <div className="grid grid-cols-2 gap-3">
             <div className="p-3.5 rounded-xl bg-blue-50/60 dark:bg-blue-950/25 border border-blue-200/80 dark:border-blue-900/60 space-y-0.5">
               <div className="text-[11px] text-slate-600 dark:text-slate-400">
-                {usingCustomPremium ? 'Entered Option Price' : 'Est. Option Price'}
+                {usingCustomPremium ? 'Entered Option Entry Price' : 'Est. Option Entry Price'}
               </div>
               <div className="text-base font-bold font-mono tabular-nums text-blue-800 dark:text-sky-300">
                 ₹{optionMetrics.premium.toFixed(2)}
@@ -364,41 +448,84 @@ export function OptionCapitalCalculator({
                 100% upfront premium paid
               </div>
             </div>
+          </div>
 
-            <div className="p-3.5 rounded-xl bg-red-50/50 dark:bg-red-950/20 border border-red-200/80 dark:border-red-900/50 space-y-0.5">
+          {/* Option Targets, Booked & SL Hit Cards */}
+          <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+            <div className="p-3.5 rounded-xl bg-emerald-50/40 dark:bg-emerald-950/15 border border-emerald-200/70 dark:border-emerald-900/50 space-y-0.5">
               <div className="text-[11px] text-slate-600 dark:text-slate-400">
-                Est. Option Loss at SL
+                Target 1 (1:1 Opt Profit)
               </div>
-              <div className="text-base font-bold font-mono tabular-nums text-red-700 dark:text-red-400">
-                -{formatInr(optionMetrics.estLossAmt)}{' '}
-                <span className="text-xs">
-                  (-{formatPct(optionMetrics.estLossPct)})
-                </span>
+              <div className="text-base font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                +{formatInr(optionMetrics.estT1ProfitAmt)}{' '}
+                <span className="text-xs">(+{formatPct(optionMetrics.estT1ProfitPct)})</span>
               </div>
               <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                Opt SL ₹{optionMetrics.estOptSlPrice.toFixed(2)} (-₹{optionMetrics.estOptSlPts.toFixed(2)})
+                Opt T1 ₹{optionMetrics.estOptT1Price.toFixed(2)} (+₹{optionMetrics.estOptT1Pts.toFixed(2)})
               </div>
             </div>
 
-            <div className="p-3.5 rounded-xl bg-emerald-50/50 dark:bg-emerald-950/20 border border-emerald-200/80 dark:border-emerald-900/50 space-y-0.5">
+            <div className="p-3.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/25 border border-emerald-200 dark:border-emerald-800/70 space-y-0.5">
               <div className="text-[11px] text-slate-600 dark:text-slate-400">
-                Est. Option Profit (1:2)
+                Target 2 (1:2 Opt Profit)
               </div>
               <div className="text-base font-bold font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
                 +{formatInr(optionMetrics.estProfitAmt)}{' '}
+                <span className="text-xs">(+{formatPct(optionMetrics.estProfitPct)})</span>
+              </div>
+              <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                Opt T2 ₹{optionMetrics.estOptTgtPrice.toFixed(2)} · 50% = +{formatInr(optionMetrics.estHalfBookAmt)}
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-blue-50/60 dark:bg-blue-950/20 border border-blue-200/80 dark:border-blue-900/60 space-y-0.5">
+              <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                Opt Booked So Far (Est.)
+              </div>
+              <div
+                className={`text-base font-bold font-mono tabular-nums ${
+                  optionBookedAmt > 0
+                    ? 'text-emerald-700 dark:text-emerald-400'
+                    : optionBookedAmt < 0
+                    ? 'text-red-700 dark:text-red-400'
+                    : 'text-slate-900 dark:text-white'
+                }`}
+              >
+                {optionBookedAmt > 0 ? '+' : ''}
+                {formatInr(optionBookedAmt)}{' '}
                 <span className="text-xs">
-                  (+{formatPct(optionMetrics.estProfitPct)})
+                  ({optionBookedAmt > 0 ? '+' : ''}
+                  {formatPct(optionBookedPct)})
                 </span>
               </div>
               <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                Opt Tgt ₹{optionMetrics.estOptTgtPrice.toFixed(2)} (+₹{optionMetrics.estOptTgtPts.toFixed(2)})
+                {bookedHalf
+                  ? '50% booked at T2 · Rest SL Cost'
+                  : isClosedSl
+                  ? 'Est. loss booked at SL'
+                  : isClosedExit
+                  ? `Est. closed (${status})`
+                  : `At T2 book 50% (+${formatInr(optionMetrics.estHalfBookAmt)})`}
+              </div>
+            </div>
+
+            <div className="p-3.5 rounded-xl bg-red-50/50 dark:bg-red-950/20 border border-red-200/80 dark:border-red-900/50 space-y-0.5">
+              <div className="text-[11px] text-slate-600 dark:text-slate-400">
+                If SL Hit (Option)
+              </div>
+              <div className="text-base font-bold font-mono tabular-nums text-red-700 dark:text-red-400">
+                -{formatInr(optionMetrics.estLossAmt)}{' '}
+                <span className="text-xs">(-{formatPct(optionMetrics.estLossPct)})</span>
+              </div>
+              <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                Opt SL ₹{optionMetrics.estOptSlPrice.toFixed(2)} (-₹{optionMetrics.estOptSlPts.toFixed(2)})
               </div>
             </div>
           </div>
 
           {!usingCustomPremium && activeEstimate.source !== 'fyers_live' && (
             <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed">
-              Live NSE option chain is blocked without a broker feed, so this premium uses Black-Scholes from the live spot price (₹{spotPrice.toFixed(2)}). Paste your broker&apos;s exact option LTP in <strong>Option Price (₹)</strong> to calculate exact capital required and % return.
+              Live NSE option chain is blocked without a broker feed, so this premium uses Black-Scholes from live spot (₹{spotPrice.toFixed(2)}). Paste your broker&apos;s exact option LTP in <strong>Option Price (₹)</strong> to update exact capital required, targets, and SL amounts.
             </p>
           )}
         </div>

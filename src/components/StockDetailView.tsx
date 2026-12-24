@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useCallback, useMemo, useState } from 'react';
 import {
   ArrowLeft,
   Check,
@@ -7,8 +7,15 @@ import {
   Copy,
   Send,
 } from 'lucide-react';
-import { cleanTickerName, copyToClipboard } from '../lib/atmStrike';
 import {
+  cleanTickerName,
+  computeAtmStrike,
+  copyToClipboard,
+  formatOptionCopyText,
+  formatStrikeLabel,
+} from '../lib/atmStrike';
+import {
+  estimateBlackScholesOption,
   formatInr,
   formatPct,
   getEquityCapitalMetrics,
@@ -23,7 +30,7 @@ import {
 } from '../types/strategy';
 import { CandlestickChart } from './CandlestickChart';
 import { CopyAtmBar } from './CopyAtmBar';
-import { OptionCapitalCalculator } from './OptionCapitalCalculator';
+import { ActiveOptionState, OptionCapitalCalculator } from './OptionCapitalCalculator';
 
 interface StockDetailViewProps {
   snapshot: TradeSnapshot;
@@ -57,11 +64,31 @@ export function StockDetailView({
   onOpenTradeTicket,
 }: StockDetailViewProps) {
   const [copiedCashName, setCopiedCashName] = useState(false);
+  const [copiedEventKey, setCopiedEventKey] = useState<string | null>(null);
+  const [activeOption, setActiveOption] = useState<ActiveOptionState | null>(null);
+
+  const handleOptionStateChange = useCallback((state: ActiveOptionState) => {
+    setActiveOption((prev) => {
+      if (
+        prev &&
+        prev.atmStrike === state.atmStrike &&
+        prev.optionType === state.optionType &&
+        prev.premium === state.premium &&
+        prev.delta === state.delta &&
+        prev.ivPct === state.ivPct &&
+        prev.usingCustomPremium === state.usingCustomPremium &&
+        prev.source === state.source
+      ) {
+        return prev;
+      }
+      return state;
+    });
+  }, []);
 
   const clean = cleanTickerName(snapshot.ticker);
   const isFno = (snapshot.segment ?? 'FNO') === 'FNO';
   const side: 'BUY' | 'SELL' = scan.bias === 'LONG' ? 'BUY' : 'SELL';
-  const optionSide: 'CE' | 'PE' = scan.bias === 'SHORT' ? 'PE' : 'CE';
+  const optionSide: 'CE' | 'PE' = activeOption?.optionType ?? (scan.bias === 'SHORT' ? 'PE' : 'CE');
   const sig = snapshot.activeSignal;
 
   const entry = snapshot.entryPrice ?? sig?.triggerPrice ?? snapshot.currentPrice;
@@ -118,6 +145,45 @@ export function StockDetailView({
     await copyToClipboard(clean);
     setCopiedCashName(true);
     window.setTimeout(() => setCopiedCashName(false), 1400);
+  };
+
+  const atmStrike = activeOption?.atmStrike ?? computeAtmStrike(snapshot.ticker, entry);
+  const activeIvPct = activeOption?.ivPct ?? 30;
+  const brokerStrikeText = formatOptionCopyText(snapshot.ticker, atmStrike, optionSide);
+
+  const candleCloseByTime = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const c of snapshot.evaluatedCandles) {
+      map.set(c.time, c.close);
+    }
+    return map;
+  }, [snapshot.evaluatedCandles]);
+
+  const handleCopyEventStrike = async (key: string) => {
+    await copyToClipboard(brokerStrikeText);
+    setCopiedEventKey(key);
+    window.setTimeout(() => {
+      setCopiedEventKey((cur) => (cur === key ? null : cur));
+    }, 1400);
+  };
+
+  const getEventOptionPrice = (
+    evType: string,
+    evTime: string,
+    evMessage: string
+  ): { price: number; isCustom: boolean; isEntryLike: boolean } => {
+    const isEntryLike = evType === 'entry' || evType === 'signal' || evType === 'trail';
+    if (isEntryLike && activeOption?.usingCustomPremium && activeOption.premium > 0) {
+      return { price: activeOption.premium, isCustom: true, isEntryLike };
+    }
+    const priceMatch = evMessage.match(/@\s*(\d+(?:\.\d+)?)/);
+    const parsedSpot = priceMatch ? Number(priceMatch[1]) : NaN;
+    const evSpot =
+      Number.isFinite(parsedSpot) && parsedSpot > 0
+        ? parsedSpot
+        : candleCloseByTime.get(evTime) ?? entry;
+    const est = estimateBlackScholesOption(evSpot, atmStrike, optionSide, activeIvPct / 100);
+    return { price: est.premium, isCustom: false, isEntryLike };
   };
 
   return (
@@ -315,7 +381,7 @@ export function StockDetailView({
         </div>
       </div>
 
-      {/* Option Price, Capital Required & % Returns Calculator */}
+      {/* Option Price, Capital, Targets & SL Breakdown */}
       <OptionCapitalCalculator
         ticker={snapshot.ticker}
         spotPrice={snapshot.currentPrice}
@@ -325,6 +391,12 @@ export function StockDetailView({
         equityQty={qty}
         bias={scan.bias}
         isFno={isFno}
+        status={snapshot.status}
+        bookedHalf={snapshot.bookedHalf}
+        realizedPnl={snapshot.realizedPnl}
+        qtyInitial={snapshot.qtyInitial}
+        qtyRemaining={snapshot.qtyRemaining}
+        onOptionStateChange={handleOptionStateChange}
       />
 
       {/* Main Chart + Stock-Specific Timeline & Checklist */}
@@ -373,42 +445,95 @@ export function StockDetailView({
             </div>
           </div>
 
-          {/* Stock-Specific Event Timeline */}
+          {/* Stock-Specific Event Timeline with Option Entry Price & Copy Strike */}
           <div className="rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800">
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                {clean} Event Log ({snapshot.events.length})
-              </h2>
+            <div className="px-4 py-3 border-b border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                  {clean} Event Log ({snapshot.events.length})
+                </h2>
+                {isFno && atmStrike > 0 && (
+                  <div className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                    ATM: {clean} {formatStrikeLabel(atmStrike)} {optionSide}
+                  </div>
+                )}
+              </div>
+              {isFno && atmStrike > 0 && (
+                <button
+                  type="button"
+                  onClick={() => handleCopyEventStrike('header')}
+                  className="min-h-[32px] inline-flex items-center gap-1 px-2.5 text-[11px] font-mono font-semibold rounded-lg border border-blue-200 dark:border-blue-800 bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-sky-300 hover:bg-blue-100 dark:hover:bg-blue-900/50 transition-colors"
+                >
+                  {copiedEventKey === 'header' ? (
+                    <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                  ) : (
+                    <Copy className="w-3 h-3" aria-hidden="true" />
+                  )}
+                  {copiedEventKey === 'header' ? 'Copied!' : 'Copy Strike'}
+                </button>
+              )}
             </div>
-            <div className="max-h-[340px] overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70">
+            <div className="max-h-[420px] overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800/70">
               {snapshot.events.length === 0 ? (
                 <div className="p-4 text-xs text-slate-500 dark:text-slate-400">
                   No signal events formed yet for {clean}.
                 </div>
               ) : (
-                [...snapshot.events].reverse().map((ev, i) => (
-                  <div key={`${ev.time}-${i}`} className="px-4 py-2.5 space-y-0.5">
-                    <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
-                      <span
-                        className={`font-semibold uppercase ${
-                          ev.type === 'entry'
-                            ? 'text-blue-700 dark:text-sky-400'
-                            : ev.type === 'signal' || ev.type === 'trail'
-                            ? 'text-amber-700 dark:text-amber-400'
-                            : ev.type === 'sl'
-                            ? 'text-red-700 dark:text-red-400'
-                            : 'text-emerald-700 dark:text-emerald-400'
-                        }`}
-                      >
-                        {ev.type}
-                      </span>
-                      <span className="text-slate-500 dark:text-slate-400">{ev.time} IST</span>
+                [...snapshot.events].reverse().map((ev, i) => {
+                  const rowKey = `${ev.time}-${i}`;
+                  const showOptInfo = isFno && atmStrike > 0 && ev.type !== 'info';
+                  const optInfo = showOptInfo
+                    ? getEventOptionPrice(ev.type, ev.time, ev.message)
+                    : null;
+                  return (
+                    <div key={rowKey} className="px-4 py-2.5 space-y-1.5">
+                      <div className="flex items-center justify-between text-[11px] font-mono tabular-nums">
+                        <span
+                          className={`font-semibold uppercase ${
+                            ev.type === 'entry'
+                              ? 'text-blue-700 dark:text-sky-400'
+                              : ev.type === 'signal' || ev.type === 'trail'
+                              ? 'text-amber-700 dark:text-amber-400'
+                              : ev.type === 'sl'
+                              ? 'text-red-700 dark:text-red-400'
+                              : 'text-emerald-700 dark:text-emerald-400'
+                          }`}
+                        >
+                          {ev.type}
+                        </span>
+                        <span className="text-slate-500 dark:text-slate-400">{ev.time} IST</span>
+                      </div>
+                      <p className="text-xs text-slate-700 dark:text-slate-300 leading-snug">
+                        {ev.message}
+                      </p>
+                      {showOptInfo && optInfo && (
+                        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-100 dark:border-slate-800/60">
+                          <span className="text-[11px] font-mono tabular-nums text-blue-800 dark:text-sky-300 font-semibold">
+                            {optInfo.isEntryLike ? 'Opt Entry' : 'Opt Price'}:{' '}
+                            {optInfo.isCustom ? '' : '~'}₹{optInfo.price.toFixed(2)}
+                            <span className="font-normal text-slate-500 dark:text-slate-400">
+                              {' '}
+                              · {formatStrikeLabel(atmStrike)} {optionSide}
+                            </span>
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => handleCopyEventStrike(rowKey)}
+                            className="min-h-[28px] inline-flex items-center gap-1 px-2 text-[10px] font-mono font-semibold rounded-md border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-blue-50 dark:hover:bg-blue-950/40 hover:border-blue-300 dark:hover:border-blue-700 transition-colors"
+                            aria-label={`Copy ${brokerStrikeText} for broker`}
+                          >
+                            {copiedEventKey === rowKey ? (
+                              <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                            ) : (
+                              <Copy className="w-3 h-3" aria-hidden="true" />
+                            )}
+                            {copiedEventKey === rowKey ? 'Copied' : 'Copy'}
+                          </button>
+                        </div>
+                      )}
                     </div>
-                    <p className="text-xs text-slate-700 dark:text-slate-300 leading-snug">
-                      {ev.message}
-                    </p>
-                  </div>
-                ))
+                  );
+                })
               )}
             </div>
           </div>

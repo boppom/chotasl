@@ -205,10 +205,14 @@ export interface EquityCapitalMetrics {
   fullCapital: number;
   marginCapital: number;
   slPoints: number;
+  target1Points: number;
   targetPoints: number;
   lossAmt: number;
+  target1ProfitAmt: number;
+  target1PctOnMargin: number;
   profitAmt: number;
   stockSlMovePct: number;
+  stockTarget1MovePct: number;
   stockTargetMovePct: number;
   lossPctOnMargin: number;
   profitPctOnMargin: number;
@@ -230,7 +234,9 @@ export function getEquityCapitalMetrics(
   const marginCapital = fullCapital * INTRADAY_MARGIN_FACTOR;
   const slPoints = Math.abs(safeEntry - stopLoss);
   const targetPoints = Math.abs(targetPrice - safeEntry);
+  const target1Points = slPoints > 0 ? slPoints : targetPoints * 0.5;
   const lossAmt = slPoints * safeQty;
+  const target1ProfitAmt = target1Points * safeQty;
   const profitAmt = targetPoints * safeQty;
   const halfBookProfitAmt = profitAmt * 0.5;
 
@@ -240,10 +246,14 @@ export function getEquityCapitalMetrics(
     fullCapital,
     marginCapital,
     slPoints,
+    target1Points,
     targetPoints,
     lossAmt,
+    target1ProfitAmt,
+    target1PctOnMargin: marginCapital > 0 ? (target1ProfitAmt / marginCapital) * 100 : 0,
     profitAmt,
     stockSlMovePct: (slPoints / safeEntry) * 100,
+    stockTarget1MovePct: (target1Points / safeEntry) * 100,
     stockTargetMovePct: (targetPoints / safeEntry) * 100,
     lossPctOnMargin: marginCapital > 0 ? (lossAmt / marginCapital) * 100 : 0,
     profitPctOnMargin: marginCapital > 0 ? (profitAmt / marginCapital) * 100 : 0,
@@ -262,11 +272,17 @@ export interface OptionCapitalMetrics {
   delta: number;
   capitalRequired: number;
   estOptSlPts: number;
+  estOptT1Pts: number;
   estOptTgtPts: number;
   estOptSlPrice: number;
+  estOptT1Price: number;
   estOptTgtPrice: number;
   estLossAmt: number;
+  estT1ProfitAmt: number;
+  estT1ProfitPct: number;
   estProfitAmt: number;
+  estHalfBookAmt: number;
+  estHalfBookPct: number;
   estLossPct: number;
   estProfitPct: number;
 }
@@ -286,13 +302,19 @@ export function getOptionCapitalMetrics(params: {
   const totalOptionQty = lotSize * lots;
   const capitalRequired = safePremium * totalOptionQty;
 
+  const t1StockPts =
+    params.stockSlPoints > 0 ? params.stockSlPoints : params.stockTargetPoints * 0.5;
   const estOptSlPts = Math.min(safePremium - 0.05, Math.max(0.05, params.stockSlPoints * absDelta));
+  const estOptT1Pts = Math.max(0.05, t1StockPts * absDelta);
   const estOptTgtPts = Math.max(0.05, params.stockTargetPoints * absDelta);
   const estOptSlPrice = Math.max(0.05, safePremium - estOptSlPts);
+  const estOptT1Price = safePremium + estOptT1Pts;
   const estOptTgtPrice = safePremium + estOptTgtPts;
 
   const estLossAmt = estOptSlPts * totalOptionQty;
+  const estT1ProfitAmt = estOptT1Pts * totalOptionQty;
   const estProfitAmt = estOptTgtPts * totalOptionQty;
+  const estHalfBookAmt = estProfitAmt * 0.5;
 
   return {
     lotSize,
@@ -302,11 +324,17 @@ export function getOptionCapitalMetrics(params: {
     delta: params.delta,
     capitalRequired,
     estOptSlPts,
+    estOptT1Pts,
     estOptTgtPts,
     estOptSlPrice,
+    estOptT1Price,
     estOptTgtPrice,
     estLossAmt,
+    estT1ProfitAmt,
+    estT1ProfitPct: capitalRequired > 0 ? (estT1ProfitAmt / capitalRequired) * 100 : 0,
     estProfitAmt,
+    estHalfBookAmt,
+    estHalfBookPct: capitalRequired > 0 ? (estHalfBookAmt / capitalRequired) * 100 : 0,
     estLossPct: capitalRequired > 0 ? (estLossAmt / capitalRequired) * 100 : 0,
     estProfitPct: capitalRequired > 0 ? (estProfitAmt / capitalRequired) * 100 : 0,
   };
