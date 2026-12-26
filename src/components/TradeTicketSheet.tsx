@@ -7,6 +7,7 @@ import { CopyAtmBar } from './CopyAtmBar';
 
 interface TradeTicketSheetProps {
   alert: TradeAlert | null;
+  initialMode?: 'paper' | 'live';
   fyersStatus: FyersStatusResponse | null;
   onClose: () => void;
   onOrderSubmitted: (order: BrokerOrderRecord) => void;
@@ -18,6 +19,7 @@ function roundTick(n: number): number {
 
 export function TradeTicketSheet({
   alert,
+  initialMode = 'paper',
   fyersStatus,
   onClose,
   onOrderSubmitted,
@@ -56,8 +58,8 @@ export function TradeTicketSheet({
           )
         : 0;
 
-    // Always default safely back to Paper mode & original 50/50 split rule
-    setMode('paper');
+    // Open in the exact mode chosen by the user button (defaults to safe Paper mode)
+    setMode(initialMode);
     setExitLegMode('split_50_50');
     setConfirmLive(false);
     setOrderType(alert.kind === 'ENTRY_TRIGGERED' ? 'MARKET' : 'STOP_LIMIT');
@@ -67,7 +69,7 @@ export function TradeTicketSheet({
     setTargetPrice(baseTarget);
     setError(null);
     setSuccessMsg(null);
-  }, [alert]);
+  }, [alert, initialMode]);
 
   if (!alert) return null;
 

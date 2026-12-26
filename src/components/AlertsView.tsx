@@ -9,7 +9,7 @@ interface AlertsViewProps {
   alerts: TradeAlert[];
   soundEnabled: boolean;
   onToggleSound: () => void;
-  onOpenTradeTicket: (alert: TradeAlert) => void;
+  onOpenTradeTicket: (alert: TradeAlert, mode?: 'paper' | 'live') => void;
   onInspectStock: (ticker: string) => void;
   sourceLabel: string;
 }
@@ -263,17 +263,28 @@ export function AlertsView({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2 shrink-0">
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
                   <button
                     type="button"
                     onClick={(e) => {
                       e.stopPropagation();
-                      onOpenTradeTicket(alert);
+                      onOpenTradeTicket(alert, 'paper');
                     }}
-                    className="w-full lg:w-auto min-h-[42px] inline-flex items-center justify-center gap-2 px-4 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded-xl transition-colors whitespace-nowrap"
+                    className="flex-1 sm:flex-none min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3.5 text-xs font-semibold text-slate-800 dark:text-slate-100 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 rounded-xl transition-colors whitespace-nowrap"
                   >
                     <Send className="w-3.5 h-3.5" aria-hidden="true" />
                     Paper Trade
+                  </button>
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenTradeTicket(alert, 'live');
+                    }}
+                    className="flex-1 sm:flex-none min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3.5 text-xs font-semibold text-white bg-amber-600 hover:bg-amber-500 rounded-xl transition-colors whitespace-nowrap"
+                  >
+                    <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                    Fyers Live Trade
                   </button>
                 </div>
               </article>

@@ -39,7 +39,7 @@ interface LiveScannerViewProps {
   biasMode: BiasMode;
   onBiasModeChange: (mode: BiasMode) => void;
   onManualScan: () => void;
-  onOpenTradeTicket: (alert: TradeAlert) => void;
+  onOpenTradeTicket: (alert: TradeAlert, mode?: 'paper' | 'live') => void;
   onOpenAlerts: () => void;
   onOpenReplay: () => void;
   selectedDetailTicker: string | null;

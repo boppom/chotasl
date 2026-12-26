@@ -40,7 +40,7 @@ interface StockDetailViewProps {
   allSnapshots: TradeSnapshot[];
   onBack: () => void;
   onSelectStock: (ticker: string) => void;
-  onOpenTradeTicket: (alert: TradeAlert) => void;
+  onOpenTradeTicket: (alert: TradeAlert, mode?: 'paper' | 'live') => void;
 }
 
 const STATUS_STYLE: Record<TradeStatus, string> = {
@@ -270,18 +270,24 @@ export function StockDetailView({
             </p>
           </div>
 
-          <button
-            type="button"
-            onClick={() => onOpenTradeTicket(buildTradeAlert())}
-            className={`w-full lg:w-auto min-h-[46px] inline-flex items-center justify-center gap-2 px-5 text-sm font-semibold text-white rounded-xl transition-colors whitespace-nowrap shrink-0 ${
-              side === 'BUY'
-                ? 'bg-emerald-700 hover:bg-emerald-600'
-                : 'bg-red-700 hover:bg-red-600'
-            }`}
-          >
-            <Send className="w-4 h-4" aria-hidden="true" />
-            Paper Trade ({side}{isFno ? ` · ${optionSide}` : ''})
-          </button>
+          <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 shrink-0 w-full lg:w-auto">
+            <button
+              type="button"
+              onClick={() => onOpenTradeTicket(buildTradeAlert(), 'paper')}
+              className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 text-xs sm:text-sm font-semibold text-slate-900 dark:text-white bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 rounded-xl transition-colors whitespace-nowrap shrink-0"
+            >
+              <Send className="w-4 h-4" aria-hidden="true" />
+              Paper Trade
+            </button>
+            <button
+              type="button"
+              onClick={() => onOpenTradeTicket(buildTradeAlert(), 'live')}
+              className="min-h-[44px] inline-flex items-center justify-center gap-2 px-4 text-xs sm:text-sm font-semibold text-white bg-amber-600 hover:bg-amber-500 rounded-xl transition-colors whitespace-nowrap shrink-0"
+            >
+              <Send className="w-4 h-4" aria-hidden="true" />
+              Fyers Live Trade ({side})
+            </button>
+          </div>
         </div>
 
         {/* Segment-Aware One-Click Broker Copy Bar */}

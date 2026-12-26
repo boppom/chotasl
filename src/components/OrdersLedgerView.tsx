@@ -49,10 +49,10 @@ export function OrdersLedgerView({
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
         <div className="space-y-1">
           <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-            Paper Trade Book
+            Trade Book (Paper &amp; Live)
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Track simulated entries, stop losses, 1:2 targets, and copy symbols directly to your broker.
+            Track paper and live Fyers entries, stop losses, 1:2 targets, and copy symbols directly to your broker.
           </p>
         </div>
 
@@ -69,10 +69,10 @@ export function OrdersLedgerView({
       {orders.length === 0 ? (
         <div className="p-10 text-center rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-1.5">
           <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
-            No paper trades logged yet
+            No trades logged yet
           </p>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Tap Paper Trade on any signal from Live Scanner or Alerts to record a trade with Entry, SL, 1:2 Target, and Quantity.
+            Tap Paper Trade or Fyers Live Trade on any signal from Live Scanner or Alerts to review Entry, SL, 1:2 Target, and Quantity.
           </p>
         </div>
       ) : (

@@ -86,6 +86,7 @@ export default function App() {
   const [orders, setOrders] = useState<BrokerOrderRecord[]>([]);
   const [fyersStatus, setFyersStatus] = useState<FyersStatusResponse | null>(null);
   const [ticketAlert, setTicketAlert] = useState<TradeAlert | null>(null);
+  const [ticketMode, setTicketMode] = useState<'paper' | 'live'>('paper');
   const [selectedDetailTicker, setSelectedDetailTicker] = useState<string | null>(null);
 
   const seenAlertIdsRef = useRef<Set<string>>(new Set());
@@ -452,7 +453,10 @@ export default function App() {
               setSelectedDetailTicker(null);
             }}
             onManualScan={() => void runLiveScan(true)}
-            onOpenTradeTicket={(a) => setTicketAlert(a)}
+            onOpenTradeTicket={(a, mode = 'paper') => {
+              setTicketMode(mode);
+              setTicketAlert(a);
+            }}
             onOpenAlerts={() => handleSelectTab('alerts')}
             onOpenReplay={() => handleSelectTab('replay')}
             selectedDetailTicker={selectedDetailTicker}
@@ -467,7 +471,10 @@ export default function App() {
             alerts={effectiveAlerts}
             soundEnabled={soundEnabled}
             onToggleSound={() => setSoundEnabled((v) => !v)}
-            onOpenTradeTicket={(a) => setTicketAlert(a)}
+            onOpenTradeTicket={(a, mode = 'paper') => {
+              setTicketMode(mode);
+              setTicketAlert(a);
+            }}
             onInspectStock={handleInspectStock}
             sourceLabel={alertSourceLabel}
           />
@@ -597,6 +604,7 @@ export default function App() {
       {/* Trade Execution Bottom Sheet / Modal (Paper or Live Fyers) */}
       <TradeTicketSheet
         alert={ticketAlert}
+        initialMode={ticketMode}
         fyersStatus={fyersStatus}
         onClose={() => setTicketAlert(null)}
         onOrderSubmitted={(order) => setOrders((prev) => [order, ...prev])}
