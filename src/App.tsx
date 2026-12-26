@@ -31,6 +31,7 @@ import {
   BiasMode,
   BrokerOrderRecord,
   DEFAULT_CONFIG,
+  FyersStatusResponse,
   LiveScanResponse,
   StrategyConfig,
   TradeAlert,
@@ -82,6 +83,7 @@ export default function App() {
   const [unreadCount, setUnreadCount] = useState<number>(0);
 
   const [orders, setOrders] = useState<BrokerOrderRecord[]>([]);
+  const [fyersStatus, setFyersStatus] = useState<FyersStatusResponse | null>(null);
   const [ticketAlert, setTicketAlert] = useState<TradeAlert | null>(null);
   const [selectedDetailTicker, setSelectedDetailTicker] = useState<string | null>(null);
 
@@ -107,9 +109,21 @@ export default function App() {
     }
   }, [config]);
 
+  const fetchFyersStatus = useCallback(async () => {
+    try {
+      const resp = await fetch('/api/fyers/status', { credentials: 'include' });
+      if (resp.ok) {
+        const j = (await resp.json()) as FyersStatusResponse;
+        setFyersStatus(j);
+      }
+    } catch {
+      // Non-blocking background check
+    }
+  }, []);
+
   const fetchOrders = useCallback(async () => {
     try {
-      const ordersRes = await fetch('/api/fyers/orders');
+      const ordersRes = await fetch('/api/fyers/orders', { credentials: 'include' });
       if (ordersRes.ok) {
         const j = (await ordersRes.json()) as { orders?: BrokerOrderRecord[] };
         setOrders(j.orders ?? []);
@@ -137,7 +151,9 @@ export default function App() {
         if (sectorOverride) params.set('sectorOverride', sectorOverride);
         if (force) params.set('force', '1');
 
-        const resp = await fetch(`/api/live/scan?${params.toString()}`);
+        const resp = await fetch(`/api/live/scan?${params.toString()}`, {
+          credentials: 'include',
+        });
         const rawText = await resp.text();
         let json: (LiveScanResponse & { error?: string }) | null = null;
         try {
@@ -202,9 +218,10 @@ export default function App() {
   );
 
   useEffect(() => {
+    void fetchFyersStatus();
     void fetchOrders();
     void runLiveScan(false);
-  }, [fetchOrders, runLiveScan]);
+  }, [fetchFyersStatus, fetchOrders, runLiveScan]);
 
   useEffect(() => {
     if (!autoPoll) return;
@@ -415,7 +432,16 @@ export default function App() {
         {activeTab === 'backtest' && <BacktestView config={config} />}
 
         {activeTab === 'fyers' && (
-          <OrdersLedgerView orders={orders} onRefresh={() => void fetchOrders()} />
+          <OrdersLedgerView
+            orders={orders}
+            onRefresh={() => {
+              void fetchOrders();
+              void fetchFyersStatus();
+            }}
+            fyersStatus={fyersStatus}
+            onRefreshStatus={fetchFyersStatus}
+            onFyersConnected={() => void runLiveScan(true)}
+          />
         )}
 
         {activeTab === 'replay' && (

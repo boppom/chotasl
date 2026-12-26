@@ -101,7 +101,7 @@ export function OptionCapitalCalculator({
       type: optionType,
       iv: String(ivPct),
     });
-    fetch(`/api/options/quote?${params.toString()}`)
+    fetch(`/api/options/quote?${params.toString()}`, { credentials: 'include' })
       .then((r) => (r.ok ? r.json() : null))
       .then((j) => {
         if (!cancelled && j?.ok && typeof j.premium === 'number') {

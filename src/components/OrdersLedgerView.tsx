@@ -2,14 +2,24 @@ import { useState } from 'react';
 import { Check, Copy, RefreshCw } from 'lucide-react';
 import { cleanTickerName, copyToClipboard } from '../lib/atmStrike';
 import { formatInr, formatPct, getEquityCapitalMetrics } from '../lib/optionPricing';
-import { BrokerOrderRecord } from '../types/strategy';
+import { BrokerOrderRecord, FyersStatusResponse } from '../types/strategy';
+import { FyersConnectCard } from './FyersConnectCard';
 
 interface OrdersLedgerViewProps {
   orders: BrokerOrderRecord[];
   onRefresh: () => void;
+  fyersStatus: FyersStatusResponse | null;
+  onRefreshStatus: () => Promise<void> | void;
+  onFyersConnected?: () => void;
 }
 
-export function OrdersLedgerView({ orders, onRefresh }: OrdersLedgerViewProps) {
+export function OrdersLedgerView({
+  orders,
+  onRefresh,
+  fyersStatus,
+  onRefreshStatus,
+  onFyersConnected,
+}: OrdersLedgerViewProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const handleCopySymbol = async (id: string, ticker: string) => {
@@ -20,6 +30,12 @@ export function OrdersLedgerView({ orders, onRefresh }: OrdersLedgerViewProps) {
 
   return (
     <div className="space-y-6">
+      <FyersConnectCard
+        fyersStatus={fyersStatus}
+        onRefreshStatus={onRefreshStatus}
+        onConnected={onFyersConnected}
+      />
+
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
         <div className="space-y-1">
           <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white">

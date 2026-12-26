@@ -1,4 +1,24 @@
 import express, { Request, Response } from 'express';
+import cookieParser from 'cookie-parser';
+import crypto from 'node:crypto';
+import {
+  FYERS_SESSION_COOKIE_NAME,
+  FYERS_STATE_COOKIE_NAME,
+  FYERS_TOKEN_COOKIE_NAME,
+  consumeFyersOAuthState,
+  createFyersOAuthState,
+  deleteFyersSessionToken,
+  fyersFetch,
+  getFyersRedirectUri,
+  getFyersSessionEntry,
+  getValidatedStaticProxyUrl,
+  isAllowedRequestOrigin,
+  renderOAuthCallbackHtml,
+  saveFyersSessionToken,
+  sealFyersTokenCookie,
+  sha256Hex,
+  unsealFyersTokenCookie,
+} from './oauthHelpers.js';
 import {
   ALL_ALLOWED_INDEX_SYMBOLS,
   ALL_ALLOWED_STOCK_SYMBOLS,
@@ -77,14 +97,63 @@ function getFyersCredentials(): {
   accessToken: string;
   secretKey: string;
   redirectUri: string;
+  hasRedirectUriEnv: boolean;
+  staticProxyUrl: string | null;
+  staticIpConfigured: string | null;
+  hasTelegram: boolean;
 } {
+  const staticIpRaw = (process.env.FYERS_STATIC_IP || '').trim();
   return {
     clientId: (process.env.FYERS_CLIENT_ID || '').trim(),
     accessToken: (process.env.FYERS_ACCESS_TOKEN || '').trim(),
     secretKey: (process.env.FYERS_SECRET_KEY || '').trim(),
-    redirectUri:
-      (process.env.FYERS_REDIRECT_URI || '').trim() ||
-      `${(process.env.APP_URL || 'http://localhost:3000').replace(/\/$/, '')}/api/fyers/callback`,
+    redirectUri: getFyersRedirectUri(),
+    hasRedirectUriEnv: Boolean((process.env.FYERS_REDIRECT_URI || '').trim()),
+    staticProxyUrl: getValidatedStaticProxyUrl(),
+    staticIpConfigured: staticIpRaw || null,
+    hasTelegram: Boolean(
+      (process.env.TELEGRAM_BOT_TOKEN || '').trim() &&
+        (process.env.TELEGRAM_CHAT_ID || '').trim()
+    ),
+  };
+}
+
+function getActiveFyersToken(req: Request): {
+  accessToken: string;
+  source: 'oauth' | 'env' | 'none';
+  fyersId: string | null;
+} {
+  const cookies = (req.cookies ?? {}) as Record<string, string | undefined>;
+  const memSession = getFyersSessionEntry(cookies[FYERS_SESSION_COOKIE_NAME]);
+  if (memSession?.accessToken) {
+    return {
+      accessToken: memSession.accessToken,
+      source: 'oauth',
+      fyersId: memSession.fyersId || null,
+    };
+  }
+  const sealedSession = unsealFyersTokenCookie(cookies[FYERS_TOKEN_COOKIE_NAME]);
+  if (sealedSession?.accessToken) {
+    return {
+      accessToken: sealedSession.accessToken,
+      source: 'oauth',
+      fyersId: sealedSession.fyersId || null,
+    };
+  }
+  const envToken = (process.env.FYERS_ACCESS_TOKEN || '').trim();
+  if (envToken) {
+    return { accessToken: envToken, source: 'env', fyersId: null };
+  }
+  return { accessToken: '', source: 'none', fyersId: null };
+}
+
+function getOAuthCookieOptions(maxAge: number) {
+  return {
+    httpOnly: true,
+    secure: true,
+    sameSite: 'none' as const,
+    path: '/',
+    maxAge,
   };
 }
 
@@ -300,10 +369,14 @@ async function fetchYahooSession(symbol: string): Promise<RawSessionSeries | nul
   }
 }
 
-async function fetchFyersSession(symbol: string): Promise<RawSessionSeries | null> {
+async function fetchFyersSession(
+  symbol: string,
+  accessTokenOverride?: string
+): Promise<RawSessionSeries | null> {
   if (!isAllowedYahooSymbol(symbol)) return null;
   const creds = getFyersCredentials();
-  if (!creds.clientId || !creds.accessToken) return null;
+  const activeToken = accessTokenOverride || creds.accessToken;
+  if (!creds.clientId || !activeToken) return null;
 
   const cacheKey = `fy:${symbol}`;
   const hit = seriesCache.get(cacheKey);
@@ -318,7 +391,7 @@ async function fetchFyersSession(symbol: string): Promise<RawSessionSeries | nul
   const rangeFrom = dt.toISOString().slice(0, 10);
 
   try {
-    const authHeader = `${creds.clientId}:${creds.accessToken}`;
+    const authHeader = `${creds.clientId}:${activeToken}`;
     const url = new URL('/data/history', FYERS_API_HOST);
     url.searchParams.set('symbol', fyersSym);
     url.searchParams.set('resolution', '5');
@@ -329,7 +402,7 @@ async function fetchFyersSession(symbol: string): Promise<RawSessionSeries | nul
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 9000);
-    const resp = await fetch(url.toString(), {
+    const resp = await fyersFetch(url.toString(), {
       signal: controller.signal,
       headers: { Authorization: authHeader, Accept: 'application/json' },
     });
@@ -393,10 +466,11 @@ async function fetchFyersSession(symbol: string): Promise<RawSessionSeries | nul
 
 async function fetchSessionSeries(
   symbol: string,
-  provider: 'yfinance' | 'fyers'
+  provider: 'yfinance' | 'fyers',
+  fyersAccessToken?: string
 ): Promise<RawSessionSeries | null> {
   if (provider === 'fyers') {
-    const fyersData = await fetchFyersSession(symbol);
+    const fyersData = await fetchFyersSession(symbol, fyersAccessToken);
     if (fyersData) return fyersData;
   }
   return fetchYahooSession(symbol);
@@ -608,6 +682,8 @@ function buildFyersOrderPayload(params: {
 
 export function createApiApp() {
   const app = express();
+  app.set('trust proxy', 1);
+  app.use(cookieParser());
   app.use(express.json({ limit: '64kb' }));
 
   app.get('/api/health', (_req: Request, res: Response) => {
@@ -615,17 +691,237 @@ export function createApiApp() {
     res.json({ ok: true, ist, marketOpen: ist.isMarketOpen });
   });
 
-  app.get('/api/fyers/status', (_req: Request, res: Response) => {
+  app.get('/api/fyers/status', (req: Request, res: Response) => {
     const creds = getFyersCredentials();
+    const tokenInfo = getActiveFyersToken(req);
+    const hasAccessToken = Boolean(tokenInfo.accessToken);
     res.json({
-      configured: Boolean(creds.clientId && creds.accessToken),
+      configured: Boolean(creds.clientId && hasAccessToken),
       hasClientId: Boolean(creds.clientId),
-      hasAccessToken: Boolean(creds.accessToken),
+      hasAccessToken,
       hasSecretKey: Boolean(creds.secretKey),
+      hasRedirectUriEnv: creds.hasRedirectUriEnv,
+      hasStaticProxy: Boolean(creds.staticProxyUrl),
+      staticIpConfigured: creds.staticIpConfigured,
+      hasTelegram: creds.hasTelegram,
+      connectedViaOAuth: tokenInfo.source === 'oauth',
+      tokenSource: tokenInfo.source,
+      fyersId: tokenInfo.fyersId,
       clientIdMasked: maskId(creds.clientId),
       redirectUri: creds.redirectUri,
-      envVars: ['FYERS_CLIENT_ID', 'FYERS_SECRET_KEY', 'FYERS_ACCESS_TOKEN', 'FYERS_REDIRECT_URI'],
+      envVars: [
+        'FYERS_CLIENT_ID',
+        'FYERS_SECRET_KEY',
+        'FYERS_REDIRECT_URI',
+        'FYERS_STATIC_PROXY_URL',
+        'FYERS_STATIC_IP',
+        'FYERS_ACCESS_TOKEN',
+      ],
     });
+  });
+
+  app.get('/api/fyers/auth/url', (_req: Request, res: Response) => {
+    const creds = getFyersCredentials();
+    if (!creds.clientId || !creds.secretKey) {
+      res.status(400).json({
+        ok: false,
+        error:
+          'Missing FYERS_CLIENT_ID or FYERS_SECRET_KEY on the server. Add both environment variables in Vercel / server Secrets first.',
+      });
+      return;
+    }
+
+    const { state, nonce } = createFyersOAuthState();
+    res.cookie(FYERS_STATE_COOKIE_NAME, nonce, getOAuthCookieOptions(10 * 60 * 1000));
+
+    const authUrl = new URL(`${FYERS_API_HOST}/api/v3/generate-authcode`);
+    authUrl.searchParams.set('client_id', creds.clientId);
+    authUrl.searchParams.set('redirect_uri', creds.redirectUri);
+    authUrl.searchParams.set('response_type', 'code');
+    authUrl.searchParams.set('state', state);
+
+    res.json({
+      ok: true,
+      url: authUrl.toString(),
+      redirectUri: creds.redirectUri,
+    });
+  });
+
+  app.get(
+    ['/auth/callback', '/auth/callback/', '/api/fyers/callback', '/api/fyers/callback/'],
+    async (req: Request, res: Response) => {
+      const cookies = (req.cookies ?? {}) as Record<string, string | undefined>;
+      const stateNonce = cookies[FYERS_STATE_COOKIE_NAME];
+      res.clearCookie(FYERS_STATE_COOKIE_NAME, {
+        httpOnly: true,
+        secure: true,
+        sameSite: 'none',
+        path: '/',
+      });
+
+      const incomingError =
+        typeof req.query.error === 'string'
+          ? req.query.error
+          : typeof req.query.s === 'string' && req.query.s === 'error'
+          ? String(req.query.message || 'Authorization denied by Fyers')
+          : null;
+      if (incomingError) {
+        res.status(400).type('html').send(renderOAuthCallbackHtml(false, incomingError));
+        return;
+      }
+
+      const authCode =
+        typeof req.query.auth_code === 'string'
+          ? req.query.auth_code.trim()
+          : typeof req.query.code === 'string'
+          ? req.query.code.trim()
+          : '';
+      const incomingState = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+
+      if (!authCode || !consumeFyersOAuthState(incomingState, stateNonce)) {
+        res
+          .status(400)
+          .type('html')
+          .send(
+            renderOAuthCallbackHtml(
+              false,
+              'Invalid or expired Fyers login state. Please close this window and click Connect with Fyers again.'
+            )
+          );
+        return;
+      }
+
+      const creds = getFyersCredentials();
+      if (!creds.clientId || !creds.secretKey) {
+        res
+          .status(500)
+          .type('html')
+          .send(
+            renderOAuthCallbackHtml(
+              false,
+              'Server is missing FYERS_CLIENT_ID or FYERS_SECRET_KEY.'
+            )
+          );
+        return;
+      }
+
+      try {
+        const appIdHash = sha256Hex(`${creds.clientId}:${creds.secretKey}`);
+        const tokenResp = await fyersFetch(`${FYERS_API_HOST}/api/v3/validate-authcode`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify({
+            grant_type: 'authorization_code',
+            appIdHash,
+            code: authCode,
+          }),
+          signal: AbortSignal.timeout(12_000),
+        });
+
+        const tokenData = (await tokenResp.json()) as {
+          s?: string;
+          access_token?: string;
+          message?: string;
+        };
+
+        if (!tokenResp.ok || tokenData.s !== 'ok' || !tokenData.access_token) {
+          const msg = tokenData.message || `Token exchange rejected (HTTP ${tokenResp.status}).`;
+          res.status(400).type('html').send(renderOAuthCallbackHtml(false, msg));
+          return;
+        }
+
+        let fyersId: string | undefined;
+        try {
+          const profResp = await fyersFetch(`${FYERS_API_HOST}/api/v3/profile`, {
+            headers: {
+              Authorization: `${creds.clientId}:${tokenData.access_token}`,
+              Accept: 'application/json',
+            },
+            signal: AbortSignal.timeout(6_000),
+          });
+          if (profResp.ok) {
+            const profJson = (await profResp.json()) as {
+              s?: string;
+              data?: { fy_id?: string };
+            };
+            if (profJson.s === 'ok' && profJson.data?.fy_id) {
+              fyersId = profJson.data.fy_id;
+            }
+          }
+        } catch {
+          // Non-fatal profile lookup failure
+        }
+
+        const sessionId = crypto.randomBytes(24).toString('hex');
+        saveFyersSessionToken(sessionId, tokenData.access_token, fyersId);
+        const sealedToken = sealFyersTokenCookie(tokenData.access_token, fyersId);
+
+        res.cookie(FYERS_SESSION_COOKIE_NAME, sessionId, getOAuthCookieOptions(24 * 60 * 60 * 1000));
+        res.cookie(FYERS_TOKEN_COOKIE_NAME, sealedToken, getOAuthCookieOptions(24 * 60 * 60 * 1000));
+
+        res.status(200).type('html').send(renderOAuthCallbackHtml(true));
+      } catch {
+        res
+          .status(500)
+          .type('html')
+          .send(
+            renderOAuthCallbackHtml(
+              false,
+              'Could not reach Fyers token endpoint. Verify static proxy settings if configured.'
+            )
+          );
+      }
+    }
+  );
+
+  app.post('/api/fyers/auth/logout', (req: Request, res: Response) => {
+    if (!isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ ok: false, error: 'Forbidden origin.' });
+      return;
+    }
+    const cookies = (req.cookies ?? {}) as Record<string, string | undefined>;
+    deleteFyersSessionToken(cookies[FYERS_SESSION_COOKIE_NAME]);
+    const clearOpts = {
+      httpOnly: true,
+      secure: true,
+      sameSite: 'none' as const,
+      path: '/',
+    };
+    res.clearCookie(FYERS_SESSION_COOKIE_NAME, clearOpts);
+    res.clearCookie(FYERS_TOKEN_COOKIE_NAME, clearOpts);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/fyers/egress-ip', async (_req: Request, res: Response) => {
+    const creds = getFyersCredentials();
+    try {
+      const resp = await fyersFetch('https://api.ipify.org?format=json', {
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!resp.ok) {
+        res.status(502).json({
+          ok: false,
+          error: `IP check returned HTTP ${resp.status}. Verify FYERS_STATIC_PROXY_URL credentials.`,
+        });
+        return;
+      }
+      const data = (await resp.json()) as { ip?: string };
+      const ip = String(data.ip || '').trim();
+      const configuredStaticIp = creds.staticIpConfigured;
+      res.json({
+        ok: true,
+        ip,
+        viaProxy: Boolean(creds.staticProxyUrl),
+        configuredStaticIp,
+        matches: configuredStaticIp ? ip === configuredStaticIp : null,
+      });
+    } catch {
+      res.status(502).json({
+        ok: false,
+        error:
+          'Unable to verify outbound IP through proxy. Check FYERS_STATIC_PROXY_URL format and firewall rules.',
+      });
+    }
   });
 
   app.get('/api/fyers/orders', (_req: Request, res: Response) => {
@@ -830,14 +1126,15 @@ export function createApiApp() {
     }
 
     const creds = getFyersCredentials();
-    if (creds.clientId && creds.accessToken) {
+    const tokenInfo = getActiveFyersToken(req);
+    if (creds.clientId && tokenInfo.accessToken) {
       try {
         const fyersSym = toFyersSymbol(ticker);
         const url = new URL('https://api-t1.fyers.in/data/options-chain-v3');
         url.searchParams.set('symbol', fyersSym);
         url.searchParams.set('strikecount', '5');
-        const fResp = await fetch(url.toString(), {
-          headers: { Authorization: `${creds.clientId}:${creds.accessToken}` },
+        const fResp = await fyersFetch(url.toString(), {
+          headers: { Authorization: `${creds.clientId}:${tokenInfo.accessToken}` },
           signal: AbortSignal.timeout(8000),
         });
         if (fResp.ok) {
@@ -979,22 +1276,29 @@ export function createApiApp() {
     }
 
     const creds = getFyersCredentials();
-    if (!creds.clientId || !creds.accessToken) {
+    const tokenInfo = getActiveFyersToken(req);
+    if (tokenInfo.source === 'oauth' && !isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ ok: false, error: 'Forbidden origin for live broker order.' });
+      return;
+    }
+    if (!creds.clientId || !tokenInfo.accessToken) {
       res.status(400).json({
         ok: false,
-        error: 'Fyers credentials are not configured on the server. Add FYERS_CLIENT_ID and FYERS_ACCESS_TOKEN in server Secrets.',
+        error:
+          'Fyers is not connected yet. Open the Orders tab and click Connect with Fyers, or add FYERS_CLIENT_ID and FYERS_ACCESS_TOKEN in server environment variables.',
       });
       return;
     }
 
     try {
-      const fyersResp = await fetch(`${FYERS_API_HOST}/api/v3/orders/sync`, {
+      const fyersResp = await fyersFetch(`${FYERS_API_HOST}/api/v3/orders/sync`, {
         method: 'POST',
         headers: {
-          Authorization: `${creds.clientId}:${creds.accessToken}`,
+          Authorization: `${creds.clientId}:${tokenInfo.accessToken}`,
           'Content-Type': 'application/json',
         },
         body: JSON.stringify(fyersPayload),
+        signal: AbortSignal.timeout(12_000),
       });
       const data = (await fyersResp.json()) as { s?: string; id?: string; message?: string };
       const succeeded = fyersResp.ok && data.s === 'ok';
@@ -1052,14 +1356,15 @@ export function createApiApp() {
 
     const warnings: string[] = [];
     const creds = getFyersCredentials();
+    const tokenInfo = getActiveFyersToken(req);
     const providerUsed: 'yfinance' | 'fyers' =
-      cfg.requestedProvider === 'fyers' && creds.clientId && creds.accessToken
+      cfg.requestedProvider === 'fyers' && creds.clientId && tokenInfo.accessToken
         ? 'fyers'
         : 'yfinance';
 
     if (cfg.requestedProvider === 'fyers' && providerUsed === 'yfinance') {
       warnings.push(
-        'Fyers server secrets not set; scanning live NSE candles via yfinance fallback.'
+        'Fyers session not connected; scanning live NSE candles via yfinance fallback.'
       );
     }
 
@@ -1067,7 +1372,10 @@ export function createApiApp() {
     const sectorResults = await mapWithConcurrency(
       SECTOR_DEFINITIONS,
       6,
-      async (def) => ({ def, data: await fetchSessionSeries(def.yahooSymbol, providerUsed) })
+      async (def) => ({
+        def,
+        data: await fetchSessionSeries(def.yahooSymbol, providerUsed, tokenInfo.accessToken),
+      })
     );
 
     const validSectors = sectorResults.filter((s) => s.data !== null);
@@ -1084,7 +1392,7 @@ export function createApiApp() {
     const breadthResults = await mapWithConcurrency(
       NIFTY_50_BREADTH_SYMBOLS,
       8,
-      async (sym) => fetchSessionSeries(sym, providerUsed)
+      async (sym) => fetchSessionSeries(sym, providerUsed, tokenInfo.accessToken)
     );
     let advances0925 = 0;
     let declines0925 = 0;
@@ -1259,7 +1567,7 @@ export function createApiApp() {
     const stockSeriesRaw = await mapWithConcurrency(
       targetSymbols,
       5,
-      async (sym) => fetchSessionSeries(sym, providerUsed)
+      async (sym) => fetchSessionSeries(sym, providerUsed, tokenInfo.accessToken)
     );
     const validStocks = stockSeriesRaw.filter((s): s is RawSessionSeries => s !== null);
 

@@ -273,6 +273,13 @@ export interface FyersStatusResponse {
   hasClientId: boolean;
   hasAccessToken: boolean;
   hasSecretKey: boolean;
+  hasRedirectUriEnv: boolean;
+  hasStaticProxy: boolean;
+  staticIpConfigured: string | null;
+  hasTelegram: boolean;
+  connectedViaOAuth: boolean;
+  tokenSource: 'oauth' | 'env' | 'none';
+  fyersId: string | null;
   clientIdMasked: string | null;
   redirectUri: string;
   envVars: string[];
