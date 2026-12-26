@@ -18,6 +18,7 @@ import { ReplayDeskView } from './components/ReplayDeskView';
 import { StrategyLogicView } from './components/StrategyLogicView';
 import { TopBar } from './components/TopBar';
 import { TradeTicketSheet } from './components/TradeTicketSheet';
+import { useFyersOAuth } from './hooks/useFyersOAuth';
 import { playAlertChime, showBrowserNotification } from './lib/alertSound';
 import { toFyersSymbol } from './lib/nseUniverse';
 import {
@@ -223,6 +224,24 @@ export default function App() {
     void runLiveScan(false);
   }, [fetchFyersStatus, fetchOrders, runLiveScan]);
 
+  const handleFyersConnected = useCallback(() => {
+    if (config.dataProvider !== 'fyers') {
+      setConfig((prev) => ({ ...prev, dataProvider: 'fyers' }));
+    } else {
+      void runLiveScan(true);
+    }
+  }, [config.dataProvider, runLiveScan]);
+
+  const handleFyersDisconnected = useCallback(() => {
+    setConfig((prev) => ({ ...prev, dataProvider: 'yfinance' }));
+  }, []);
+
+  const fyersOAuth = useFyersOAuth({
+    onRefreshStatus: fetchFyersStatus,
+    onConnected: handleFyersConnected,
+    onDisconnected: handleFyersDisconnected,
+  });
+
   useEffect(() => {
     if (!autoPoll) return;
     const interval = window.setInterval(() => {
@@ -350,7 +369,32 @@ export default function App() {
         onScanNow={() => void runLiveScan(true)}
         scanning={scanLoading}
         unreadAlerts={unreadCount}
+        fyersStatus={fyersStatus}
+        fyersConnecting={fyersOAuth.connecting}
+        onConnectFyers={() => void fyersOAuth.connect()}
       />
+
+      {/* Fyers Auth Status Strip when triggered from TopBar outside Orders tab */}
+      {fyersOAuth.authMessage && activeTab !== 'fyers' && (
+        <div
+          role="status"
+          className={`sticky top-[54px] md:top-16 z-20 px-4 py-2 border-b flex items-center justify-between gap-3 text-xs ${
+            fyersOAuth.authMessage.type === 'success'
+              ? 'bg-emerald-50 dark:bg-emerald-950/90 border-emerald-200 dark:border-emerald-900 text-emerald-900 dark:text-emerald-200'
+              : 'bg-red-50 dark:bg-red-950/90 border-red-200 dark:border-red-900 text-red-900 dark:text-red-200'
+          }`}
+        >
+          <span>{fyersOAuth.authMessage.text}</span>
+          <button
+            type="button"
+            onClick={fyersOAuth.clearMessage}
+            aria-label="Dismiss Fyers connection message"
+            className="p-1 opacity-70 hover:opacity-100"
+          >
+            <X className="w-3.5 h-3.5" aria-hidden="true" />
+          </button>
+        </div>
+      )}
 
       {/* In-App Real-Time Alert Toast */}
       {toastAlert && (
@@ -439,8 +483,11 @@ export default function App() {
               void fetchFyersStatus();
             }}
             fyersStatus={fyersStatus}
-            onRefreshStatus={fetchFyersStatus}
-            onFyersConnected={() => void runLiveScan(true)}
+            fyersConnecting={fyersOAuth.connecting}
+            fyersDisconnecting={fyersOAuth.disconnecting}
+            fyersAuthMessage={fyersOAuth.authMessage}
+            onConnectFyers={() => void fyersOAuth.connect()}
+            onDisconnectFyers={() => void fyersOAuth.disconnect()}
           />
         )}
 
@@ -547,9 +594,10 @@ export default function App() {
         })}
       </nav>
 
-      {/* Paper Trade Bottom Sheet / Modal */}
+      {/* Trade Execution Bottom Sheet / Modal (Paper or Live Fyers) */}
       <TradeTicketSheet
         alert={ticketAlert}
+        fyersStatus={fyersStatus}
         onClose={() => setTicketAlert(null)}
         onOrderSubmitted={(order) => setOrders((prev) => [order, ...prev])}
       />

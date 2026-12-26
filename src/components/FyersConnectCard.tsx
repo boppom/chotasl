@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -6,205 +6,69 @@ import {
   ChevronUp,
   Copy,
   ExternalLink,
-  Globe,
   Link2,
   LogOut,
   ShieldCheck,
   XCircle,
 } from 'lucide-react';
 import { copyToClipboard } from '../lib/atmStrike';
+import { FyersAuthMessage } from '../hooks/useFyersOAuth';
 import { FyersStatusResponse } from '../types/strategy';
 
 interface FyersConnectCardProps {
   fyersStatus: FyersStatusResponse | null;
-  onRefreshStatus: () => Promise<void> | void;
-  onConnected?: () => void;
+  connecting: boolean;
+  disconnecting: boolean;
+  authMessage: FyersAuthMessage | null;
+  onConnect: () => void;
+  onDisconnect: () => void;
 }
 
-interface EgressIpResult {
-  ok: boolean;
-  ip?: string;
-  viaProxy?: boolean;
-  configuredStaticIp?: string | null;
-  matches?: boolean | null;
-  error?: string;
+interface EgressCheckState {
+  status: 'idle' | 'checking' | 'verified' | 'mismatch' | 'proxy_on' | 'direct' | 'error';
+  message?: string;
 }
 
 export function FyersConnectCard({
   fyersStatus,
-  onRefreshStatus,
-  onConnected,
+  connecting,
+  disconnecting,
+  authMessage,
+  onConnect,
+  onDisconnect,
 }: FyersConnectCardProps) {
-  const [connecting, setConnecting] = useState(false);
-  const [disconnecting, setDisconnecting] = useState(false);
-  const [authMessage, setAuthMessage] = useState<{
-    type: 'success' | 'error';
-    text: string;
-  } | null>(null);
   const [copiedUri, setCopiedUri] = useState(false);
-  const [checkingIp, setCheckingIp] = useState(false);
-  const [ipResult, setIpResult] = useState<EgressIpResult | null>(null);
+  const [ipCheck, setIpCheck] = useState<EgressCheckState>({ status: 'idle' });
   const [showGuide, setShowGuide] = useState(false);
 
-  const popupRef = useRef<Window | null>(null);
-  const pollTimerRef = useRef<number | null>(null);
-
-  const stopPopupPoll = useCallback(() => {
-    if (pollTimerRef.current !== null) {
-      window.clearInterval(pollTimerRef.current);
-      pollTimerRef.current = null;
-    }
-  }, []);
-
-  useEffect(() => {
-    const handleMessage = (event: MessageEvent) => {
-      if (event.origin !== window.location.origin) return;
-      if (popupRef.current && event.source !== popupRef.current) return;
-      const data = event.data as { type?: string; error?: string } | null;
-      if (!data || typeof data.type !== 'string') return;
-
-      if (data.type === 'OAUTH_AUTH_SUCCESS') {
-        stopPopupPoll();
-        popupRef.current = null;
-        setConnecting(false);
-        setAuthMessage({
-          type: 'success',
-          text: 'Fyers account connected for this session. Live Fyers quotes and order routing are ready.',
-        });
-        void Promise.resolve(onRefreshStatus()).then(() => {
-          onConnected?.();
-        });
-      } else if (data.type === 'OAUTH_AUTH_ERROR') {
-        stopPopupPoll();
-        popupRef.current = null;
-        setConnecting(false);
-        setAuthMessage({
-          type: 'error',
-          text: data.error || 'Fyers login could not be completed. Please try again.',
-        });
-      }
-    };
-
-    window.addEventListener('message', handleMessage);
-    return () => {
-      window.removeEventListener('message', handleMessage);
-      stopPopupPoll();
-    };
-  }, [onConnected, onRefreshStatus, stopPopupPoll]);
-
-  const handleConnect = async () => {
-    setAuthMessage(null);
-    setConnecting(true);
-
-    // Open popup synchronously on user gesture so browsers do not block it
-    const width = 600;
-    const height = 720;
-    const left = Math.max(0, Math.round(window.screenX + (window.outerWidth - width) / 2));
-    const top = Math.max(0, Math.round(window.screenY + (window.outerHeight - height) / 2));
-    const popup = window.open(
-      'about:blank',
-      'fyers_oauth_popup',
-      `width=${width},height=${height},left=${left},top=${top},noopener=no`
-    );
-
-    if (!popup) {
-      setConnecting(false);
-      setAuthMessage({
-        type: 'error',
-        text: 'Browser blocked the login popup. Allow popups for this site and click Connect with Fyers again.',
-      });
-      return;
-    }
-
-    popupRef.current = popup;
+  const handleVerifyStaticIp = async () => {
+    setIpCheck({ status: 'checking' });
     try {
-      popup.document.write(
-        '<!doctype html><html><head><title>Connecting to Fyers…</title></head><body style="font-family:system-ui,sans-serif;padding:32px;color:#0f172a;"><p>Redirecting to Fyers login…</p></body></html>'
-      );
-      popup.document.close();
-    } catch {
-      // Ignore document write restrictions
-    }
-
-    try {
-      const resp = await fetch('/api/fyers/auth/url', { credentials: 'include' });
-      const data = (await resp.json()) as { ok?: boolean; url?: string; error?: string };
-      if (!resp.ok || !data.url) {
-        popup.close();
-        popupRef.current = null;
-        setConnecting(false);
-        setAuthMessage({
-          type: 'error',
-          text: data.error || 'Could not start Fyers login. Check server environment variables.',
+      const resp = await fetch('/api/fyers/egress-ip', { credentials: 'include' });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        viaProxy?: boolean;
+        matches?: boolean | null;
+        error?: string;
+      };
+      if (!resp.ok || !data.ok) {
+        setIpCheck({
+          status: 'error',
+          message: data.error || 'Could not verify proxy route.',
         });
         return;
       }
-
-      popup.location.href = data.url;
-      stopPopupPoll();
-      pollTimerRef.current = window.setInterval(() => {
-        if (!popupRef.current || popupRef.current.closed) {
-          stopPopupPoll();
-          popupRef.current = null;
-          setConnecting(false);
-        }
-      }, 600);
-    } catch {
-      popup.close();
-      popupRef.current = null;
-      setConnecting(false);
-      setAuthMessage({
-        type: 'error',
-        text: 'Could not reach server endpoint (/api/fyers/auth/url).',
-      });
-    }
-  };
-
-  const handleDisconnect = async () => {
-    setDisconnecting(true);
-    setAuthMessage(null);
-    try {
-      const resp = await fetch('/api/fyers/auth/logout', {
-        method: 'POST',
-        credentials: 'include',
-      });
-      if (!resp.ok) {
-        setAuthMessage({
-          type: 'error',
-          text: 'Could not disconnect session cleanly.',
-        });
+      if (!data.viaProxy) {
+        setIpCheck({ status: 'direct' });
+      } else if (data.matches === true) {
+        setIpCheck({ status: 'verified' });
+      } else if (data.matches === false) {
+        setIpCheck({ status: 'mismatch' });
       } else {
-        setAuthMessage({
-          type: 'success',
-          text: 'Disconnected Fyers session from this browser.',
-        });
-        await onRefreshStatus();
+        setIpCheck({ status: 'proxy_on' });
       }
     } catch {
-      setAuthMessage({
-        type: 'error',
-        text: 'Could not reach server to disconnect Fyers session.',
-      });
-    } finally {
-      setDisconnecting(false);
-    }
-  };
-
-  const handleCheckIp = async () => {
-    setCheckingIp(true);
-    setIpResult(null);
-    try {
-      const resp = await fetch('/api/fyers/egress-ip', { credentials: 'include' });
-      const data = (await resp.json()) as EgressIpResult;
-      if (!resp.ok) {
-        setIpResult({ ok: false, error: data.error || `HTTP ${resp.status}` });
-      } else {
-        setIpResult(data);
-      }
-    } catch {
-      setIpResult({ ok: false, error: 'Could not reach /api/fyers/egress-ip.' });
-    } finally {
-      setCheckingIp(false);
+      setIpCheck({ status: 'error', message: 'Network check failed.' });
     }
   };
 
@@ -218,6 +82,39 @@ export function FyersConnectCard({
   };
 
   const isConnected = Boolean(fyersStatus?.configured);
+  const staticIpActive = Boolean(fyersStatus?.hasStaticProxy);
+
+  const staticIpLabel =
+    ipCheck.status === 'checking'
+      ? 'Checking…'
+      : ipCheck.status === 'verified'
+      ? 'Outbound IP: On (Verified)'
+      : ipCheck.status === 'mismatch'
+      ? 'Outbound IP: Mismatch'
+      : ipCheck.status === 'error'
+      ? 'Outbound IP: Error'
+      : ipCheck.status === 'proxy_on'
+      ? 'Outbound IP: On (Proxy)'
+      : ipCheck.status === 'direct'
+      ? 'Outbound IP: Off (Direct)'
+      : staticIpActive
+      ? 'Outbound IP: On'
+      : 'Outbound IP: Off';
+
+  const staticIpDotClass =
+    ipCheck.status === 'mismatch' || ipCheck.status === 'error'
+      ? 'bg-amber-500'
+      : ipCheck.status === 'verified' || ipCheck.status === 'proxy_on' || (ipCheck.status === 'idle' && staticIpActive)
+      ? 'bg-emerald-500'
+      : 'bg-slate-400 dark:bg-slate-600';
+
+  const staticIpTextClass =
+    ipCheck.status === 'mismatch' || ipCheck.status === 'error'
+      ? 'text-amber-700 dark:text-amber-400'
+      : ipCheck.status === 'verified' || ipCheck.status === 'proxy_on' || (ipCheck.status === 'idle' && staticIpActive)
+      ? 'text-emerald-700 dark:text-emerald-400'
+      : 'text-slate-500 dark:text-slate-400';
+
   const envItems: {
     name: string;
     set: boolean;
@@ -228,7 +125,7 @@ export function FyersConnectCard({
       name: 'FYERS_CLIENT_ID',
       set: Boolean(fyersStatus?.hasClientId),
       required: true,
-      note: 'Fyers App ID from myapi.fyers.in/dashboard (ends in -100)',
+      note: 'Fyers App ID from myapi.fyers.in/dashboard',
     },
     {
       name: 'FYERS_SECRET_KEY',
@@ -244,21 +141,21 @@ export function FyersConnectCard({
     },
     {
       name: 'FYERS_STATIC_PROXY_URL',
-      set: Boolean(fyersStatus?.hasStaticProxy),
+      set: staticIpActive,
       required: false,
-      note: 'Required on Vercel for SEBI static IP live orders',
+      note: 'Static proxy route kept private on the server',
     },
     {
       name: 'FYERS_STATIC_IP',
-      set: Boolean(fyersStatus?.staticIpConfigured),
+      set: Boolean(fyersStatus?.hasStaticIp),
       required: false,
-      note: 'Whitelisted static IPv4 for outbound verification',
+      note: 'Whitelisted static IP (masked from browser UI)',
     },
     {
       name: 'FYERS_ACCESS_TOKEN',
       set: Boolean(fyersStatus?.hasAccessToken),
       required: false,
-      note: 'Auto-managed via Connect button (optional manual override)',
+      note: 'Auto-managed via Connect button (optional override)',
     },
   ];
 
@@ -269,16 +166,19 @@ export function FyersConnectCard({
     >
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="space-y-1.5">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <span
-              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
-                isConnected ? 'bg-emerald-500' : 'bg-slate-400 dark:bg-slate-600'
-              }`}
-              aria-hidden="true"
-            />
-            <h2 className="text-base font-bold tracking-tight text-slate-900 dark:text-white">
-              Fyers API v3 Connection
-            </h2>
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+            <span className="inline-flex items-center gap-2">
+              <span
+                className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                  isConnected ? 'bg-emerald-500' : 'bg-slate-400 dark:bg-slate-600'
+                }`}
+                aria-hidden="true"
+              />
+              <h2 className="text-base font-bold tracking-tight text-slate-900 dark:text-white">
+                Fyers API v3 Connection
+              </h2>
+            </span>
+
             <span
               className={`text-xs font-medium ${
                 isConnected
@@ -288,31 +188,40 @@ export function FyersConnectCard({
             >
               {isConnected
                 ? fyersStatus?.connectedViaOAuth
-                  ? `Connected via OAuth${fyersStatus.fyersId ? ` · ${fyersStatus.fyersId}` : ''}`
-                  : 'Connected via Environment Token'
+                  ? `Connected${fyersStatus.fyersId ? ` · ${fyersStatus.fyersId}` : ''}`
+                  : 'Connected (ENV Token)'
                 : 'Not Connected'}
             </span>
+
+            <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">
+              |
+            </span>
+
+            {/* Quiet on/off static IP signal — never flashes the raw IP address */}
+            <button
+              type="button"
+              onClick={() => void handleVerifyStaticIp()}
+              disabled={ipCheck.status === 'checking'}
+              title="Quietly verify whether server requests route through your whitelisted static proxy (IP stays hidden)"
+              className="inline-flex items-center gap-1.5 text-xs font-medium hover:underline underline-offset-2 disabled:opacity-60"
+            >
+              <span
+                className={`w-2 h-2 rounded-full shrink-0 ${staticIpDotClass}`}
+                aria-hidden="true"
+              />
+              <span className={staticIpTextClass}>{staticIpLabel}</span>
+            </button>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            One-click Fyers login refreshes your daily session token automatically in an encrypted HttpOnly cookie. Tokens expire daily around 06:30 IST.
+            Connect directly from the top-right header bar anytime. Session tokens live in an encrypted HttpOnly cookie and reset daily around 06:30 IST.
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
-          <button
-            type="button"
-            onClick={handleCheckIp}
-            disabled={checkingIp}
-            className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-700 disabled:opacity-60 whitespace-nowrap"
-          >
-            <Globe className="w-3.5 h-3.5" aria-hidden="true" />
-            {checkingIp ? 'Checking IP…' : 'Check Outbound IP'}
-          </button>
-
           {fyersStatus?.connectedViaOAuth && (
             <button
               type="button"
-              onClick={handleDisconnect}
+              onClick={onDisconnect}
               disabled={disconnecting}
               className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 text-xs font-medium text-red-700 dark:text-red-400 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-lg hover:bg-red-100 dark:hover:bg-red-950/70 disabled:opacity-60 whitespace-nowrap"
             >
@@ -323,7 +232,7 @@ export function FyersConnectCard({
 
           <button
             type="button"
-            onClick={handleConnect}
+            onClick={onConnect}
             disabled={connecting}
             className="min-h-[40px] inline-flex items-center gap-1.5 px-4 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-600 dark:bg-sky-600 dark:hover:bg-sky-500 rounded-lg disabled:opacity-60 whitespace-nowrap"
           >
@@ -355,41 +264,9 @@ export function FyersConnectCard({
         </div>
       )}
 
-      {ipResult && (
-        <div
-          className={`flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-xl border text-xs font-mono tabular-nums ${
-            ipResult.ok
-              ? 'bg-slate-50 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'
-              : 'bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900 text-red-800 dark:text-red-300'
-          }`}
-        >
-          {ipResult.ok ? (
-            <>
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                <span>
-                  Outbound IP: <strong className="text-slate-900 dark:text-white">{ipResult.ip}</strong>
-                </span>
-                <span className="text-slate-500 dark:text-slate-400 font-sans">
-                  {ipResult.viaProxy ? 'Routed via static proxy' : 'Direct server IP (dynamic on Vercel)'}
-                </span>
-              </div>
-              {ipResult.configuredStaticIp && (
-                <span
-                  className={
-                    ipResult.matches
-                      ? 'text-emerald-700 dark:text-emerald-400 font-semibold font-sans'
-                      : 'text-amber-700 dark:text-amber-400 font-semibold font-sans'
-                  }
-                >
-                  {ipResult.matches
-                    ? `Matches ${ipResult.configuredStaticIp}`
-                    : `Mismatch vs ${ipResult.configuredStaticIp}`}
-                </span>
-              )}
-            </>
-          ) : (
-            <span className="font-sans">{ipResult.error}</span>
-          )}
+      {ipCheck.status === 'error' && ipCheck.message && (
+        <div className="p-3 rounded-xl border text-xs bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900 text-amber-800 dark:text-amber-300">
+          {ipCheck.message}
         </div>
       )}
 
@@ -491,34 +368,25 @@ export function FyersConnectCard({
                   myapi.fyers.in/dashboard
                   <ExternalLink className="w-3 h-3" aria-hidden="true" />
                 </a>{' '}
-                and click <strong>Create App</strong> (select Algo Trading App if you want live order placement). Copy the <strong>App ID</strong> into <code className="font-mono">FYERS_CLIENT_ID</code> and the <strong>Secret ID</strong> into <code className="font-mono">FYERS_SECRET_KEY</code>.
+                and click <strong>Create App</strong>. Copy your <strong>App ID</strong> into <code className="font-mono">FYERS_CLIENT_ID</code> and <strong>Secret ID</strong> into <code className="font-mono">FYERS_SECRET_KEY</code>.
               </p>
             </div>
 
             <div className="space-y-1">
               <div className="font-semibold text-slate-900 dark:text-white">
-                2. Register the Redirect URI
+                2. Register the exact Redirect URI
               </div>
               <p>
-                Paste the exact Redirect URI shown above into the Fyers app&apos;s Redirect URI field (for Vercel production, use <code className="font-mono">https://&lt;your-domain&gt;/auth/callback</code>). Store the identical value in <code className="font-mono">FYERS_REDIRECT_URI</code>.
+                Paste the Redirect URI shown above into the Fyers app settings and store the identical value in <code className="font-mono">FYERS_REDIRECT_URI</code> (no trailing slash).
               </p>
             </div>
 
             <div className="space-y-1">
               <div className="font-semibold text-slate-900 dark:text-white">
-                3. Add a True Static IP for Vercel (SEBI Requirement)
+                3. Route live orders through your Static IP
               </div>
               <p>
-                Vercel serverless functions use rotating IPs, while Fyers live order placement requires one whitelisted static IP (editable once every 7 days in Fyers Dashboard). Pick a static outbound HTTP proxy such as <strong>QuotaGuard Static</strong>, <strong>Fixie</strong>, or a small cloud VPS running a private HTTPS/HTTP proxy, then set <code className="font-mono">FYERS_STATIC_PROXY_URL</code> (e.g. <code className="font-mono">http://user:pass@proxy-host:port</code>) and <code className="font-mono">FYERS_STATIC_IP</code> (the bare IPv4 address). Whitelist that exact IP in your Fyers API app.
-              </p>
-            </div>
-
-            <div className="space-y-1">
-              <div className="font-semibold text-slate-900 dark:text-white">
-                4. Save in Vercel, Redeploy &amp; Connect
-              </div>
-              <p>
-                In <strong>Vercel → Project → Settings → Environment Variables</strong>, add all variables above for Production (and Preview if testing), then trigger a <strong>Redeploy</strong>. Once live, open this <strong>Orders</strong> tab, click <strong>Connect with Fyers</strong>, log in, and press <strong>Check Outbound IP</strong> to confirm traffic exits through your whitelisted IP.
+                Fyers order APIs require one whitelisted static IP (editable once every 7 days). Keep <code className="font-mono">FYERS_STATIC_PROXY_URL</code> and <code className="font-mono">FYERS_STATIC_IP</code> strictly in server environment variables. Click the quiet <strong>Outbound IP</strong> status indicator above anytime to confirm the proxy route without displaying your IP address.
               </p>
             </div>
           </div>

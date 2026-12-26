@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { Check, Copy, RefreshCw } from 'lucide-react';
 import { cleanTickerName, copyToClipboard } from '../lib/atmStrike';
 import { formatInr, formatPct, getEquityCapitalMetrics } from '../lib/optionPricing';
+import { FyersAuthMessage } from '../hooks/useFyersOAuth';
 import { BrokerOrderRecord, FyersStatusResponse } from '../types/strategy';
 import { FyersConnectCard } from './FyersConnectCard';
 
@@ -9,16 +10,22 @@ interface OrdersLedgerViewProps {
   orders: BrokerOrderRecord[];
   onRefresh: () => void;
   fyersStatus: FyersStatusResponse | null;
-  onRefreshStatus: () => Promise<void> | void;
-  onFyersConnected?: () => void;
+  fyersConnecting: boolean;
+  fyersDisconnecting: boolean;
+  fyersAuthMessage: FyersAuthMessage | null;
+  onConnectFyers: () => void;
+  onDisconnectFyers: () => void;
 }
 
 export function OrdersLedgerView({
   orders,
   onRefresh,
   fyersStatus,
-  onRefreshStatus,
-  onFyersConnected,
+  fyersConnecting,
+  fyersDisconnecting,
+  fyersAuthMessage,
+  onConnectFyers,
+  onDisconnectFyers,
 }: OrdersLedgerViewProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
@@ -32,8 +39,11 @@ export function OrdersLedgerView({
     <div className="space-y-6">
       <FyersConnectCard
         fyersStatus={fyersStatus}
-        onRefreshStatus={onRefreshStatus}
-        onConnected={onFyersConnected}
+        connecting={fyersConnecting}
+        disconnecting={fyersDisconnecting}
+        authMessage={fyersAuthMessage}
+        onConnect={onConnectFyers}
+        onDisconnect={onDisconnectFyers}
       />
 
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
@@ -79,6 +89,15 @@ export function OrdersLedgerView({
                   <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
                     <span
                       className={`font-bold ${
+                        ord.mode === 'live'
+                          ? 'text-amber-700 dark:text-amber-400'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      {ord.mode === 'live' ? 'LIVE' : 'PAPER'}
+                    </span>
+                    <span
+                      className={`font-bold ${
                         ord.side === 'BUY'
                           ? 'text-emerald-700 dark:text-emerald-400'
                           : 'text-red-700 dark:text-red-400'
@@ -102,8 +121,21 @@ export function OrdersLedgerView({
                       {copiedId === ord.id ? 'Copied' : 'Copy'}
                     </button>
                   </div>
-                  <span className="text-[11px] font-mono font-semibold text-blue-700 dark:text-sky-400">
+                  <span
+                    className={`text-[11px] font-mono font-semibold ${
+                      ord.status === 'FYERS_SUBMITTED'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : ord.status === 'FYERS_FAILED'
+                        ? 'text-red-700 dark:text-red-400'
+                        : 'text-blue-700 dark:text-sky-400'
+                    }`}
+                  >
                     {ord.brokerOrderId || ord.id}
+                    {ord.status === 'FYERS_SUBMITTED'
+                      ? ' · SUBMITTED'
+                      : ord.status === 'FYERS_FAILED'
+                      ? ' · REJECTED'
+                      : ''}
                   </span>
                 </div>
 
@@ -121,7 +153,9 @@ export function OrdersLedgerView({
                     </div>
                   </div>
                   <div>
-                    <div className="text-[10px] text-slate-400">Stop Loss</div>
+                    <div className="text-[10px] text-slate-400">
+                      SL Leg{ord.slPoints ? ` (${ord.slPoints.toFixed(2)} pts)` : ''}
+                    </div>
                     <div className="font-semibold text-red-700 dark:text-red-400">
                       ₹{ord.stopLoss.toFixed(2)}
                     </div>
@@ -130,12 +164,18 @@ export function OrdersLedgerView({
                     </div>
                   </div>
                   <div>
-                    <div className="text-[10px] text-slate-400">1:2 Target</div>
+                    <div className="text-[10px] text-slate-400">
+                      Target Leg{ord.tpPoints && ord.tpPoints > 0 ? ` (${ord.tpPoints.toFixed(2)} pts)` : ''}
+                    </div>
                     <div className="font-semibold text-emerald-700 dark:text-emerald-400">
-                      ₹{ord.targetPrice.toFixed(2)}
+                      {ord.exitLegMode === 'sl_only' ? 'Manual' : `₹${ord.targetPrice.toFixed(2)}`}
                     </div>
                     <div className="text-[10px] text-emerald-700/80 dark:text-emerald-400/80">
-                      +{formatInr(m.profitAmt)} (+{formatPct(m.profitPctOnMargin)})
+                      {ord.exitLegMode === 'split_50_50'
+                        ? '50/50 Split'
+                        : ord.exitLegMode === 'sl_only'
+                        ? 'Hold Runner'
+                        : `+${formatInr(m.profitAmt)} (+${formatPct(m.profitPctOnMargin)})`}
                     </div>
                   </div>
                   <div>
@@ -150,8 +190,19 @@ export function OrdersLedgerView({
                   </div>
                 </div>
 
-                <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
-                  {ord.orderType === 'STOP_LIMIT' ? 'SL-Limit' : ord.orderType} · {ord.createdAtIst}
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
+                  <span className="font-mono">
+                    {ord.orderType === 'STOP_LIMIT' ? 'SL-Limit' : ord.orderType} · {ord.createdAtIst}
+                  </span>
+                  {ord.brokerMessage && (
+                    <span
+                      className={
+                        ord.status === 'FYERS_FAILED' ? 'text-red-700 dark:text-red-400' : ''
+                      }
+                    >
+                      {ord.brokerMessage}
+                    </span>
+                  )}
                 </div>
               </div>
             );

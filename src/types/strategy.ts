@@ -275,7 +275,7 @@ export interface FyersStatusResponse {
   hasSecretKey: boolean;
   hasRedirectUriEnv: boolean;
   hasStaticProxy: boolean;
-  staticIpConfigured: string | null;
+  hasStaticIp: boolean;
   hasTelegram: boolean;
   connectedViaOAuth: boolean;
   tokenSource: 'oauth' | 'env' | 'none';
@@ -297,6 +297,10 @@ export interface BrokerOrderRecord {
   entryPrice: number;
   stopLoss: number;
   targetPrice: number;
+  slPoints?: number;
+  tpPoints?: number;
+  exitLegMode?: 'full_target' | 'split_50_50' | 'sl_only';
+  brokerOrderIds?: string[];
   status: 'PAPER_PLACED' | 'FYERS_SUBMITTED' | 'FYERS_FAILED';
   brokerOrderId?: string;
   brokerMessage: string;

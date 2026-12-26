@@ -163,6 +163,20 @@ function maskId(val: string): string | null {
   return `${val.slice(0, 4)}••••${val.slice(-3)}`;
 }
 
+function maskIpAddress(ip: string): string | null {
+  const trimmed = ip.trim();
+  if (!trimmed) return null;
+  const v4 = trimmed.split('.');
+  if (v4.length === 4) {
+    return `${v4[0]}.•••.•••.${v4[3]}`;
+  }
+  if (trimmed.includes(':')) {
+    const parts = trimmed.split(':');
+    return `${parts[0] || ''}::••••:${parts[parts.length - 1] || ''}`;
+  }
+  return '••••••';
+}
+
 function formatIstDateAndHm(unixSec: number): { dateStr: string; hm: string } {
   // IST is fixed UTC+05:30 (19,800s) with no daylight saving time — zero Intl allocation overhead
   const dt = new Date((unixSec + 19800) * 1000);
@@ -643,40 +657,53 @@ async function maybeSendTelegramAlerts(alerts: TradeAlert[]): Promise<void> {
   }
 }
 
+function roundTick(n: number): number {
+  return Number((Math.round(n * 20) / 20).toFixed(2));
+}
+
 function buildFyersOrderPayload(params: {
   fyersSymbol: string;
   side: 'BUY' | 'SELL';
   orderType: 'STOP_LIMIT' | 'MARKET' | 'LIMIT';
   qty: number;
   entryPrice: number;
+  slPoints: number;
+  tpPoints: number;
 }): Record<string, unknown> {
   const sideCode = params.side === 'BUY' ? 1 : -1;
   const typeCode =
     params.orderType === 'MARKET' ? 2 : params.orderType === 'LIMIT' ? 1 : 4; // 4 = Stop Limit (SL-L)
 
+  const entryTick = roundTick(params.entryPrice);
   const limitPrice =
     params.orderType === 'MARKET'
       ? 0
-      : round2(
+      : roundTick(
           params.orderType === 'STOP_LIMIT'
             ? params.side === 'BUY'
-              ? params.entryPrice * 1.0005
-              : params.entryPrice * 0.9995
-            : params.entryPrice
+              ? entryTick * 1.0005
+              : Math.max(0.05, entryTick * 0.9995)
+            : entryTick
         );
 
-  return {
+  const payload: Record<string, unknown> = {
     symbol: params.fyersSymbol,
     qty: params.qty,
     type: typeCode,
     side: sideCode,
     productType: 'INTRADAY',
     limitPrice,
-    stopPrice: params.orderType === 'STOP_LIMIT' ? round2(params.entryPrice) : 0,
+    stopPrice: params.orderType === 'STOP_LIMIT' ? entryTick : 0,
     validity: 'DAY',
     disclosedQty: 0,
     offlineOrder: false,
   };
+
+  // Fyers API v3 uses relative point offsets for stopLoss / takeProfit on INTRADAY sync orders
+  if (params.slPoints >= 0.05) payload.stopLoss = roundTick(params.slPoints);
+  if (params.tpPoints >= 0.05) payload.takeProfit = roundTick(params.tpPoints);
+
+  return payload;
 }
 
 
@@ -702,7 +729,7 @@ export function createApiApp() {
       hasSecretKey: Boolean(creds.secretKey),
       hasRedirectUriEnv: creds.hasRedirectUriEnv,
       hasStaticProxy: Boolean(creds.staticProxyUrl),
-      staticIpConfigured: creds.staticIpConfigured,
+      hasStaticIp: Boolean(creds.staticIpConfigured),
       hasTelegram: creds.hasTelegram,
       connectedViaOAuth: tokenInfo.source === 'oauth',
       tokenSource: tokenInfo.source,
@@ -910,10 +937,10 @@ export function createApiApp() {
       const configuredStaticIp = creds.staticIpConfigured;
       res.json({
         ok: true,
-        ip,
         viaProxy: Boolean(creds.staticProxyUrl),
-        configuredStaticIp,
+        hasStaticIp: Boolean(configuredStaticIp),
         matches: configuredStaticIp ? ip === configuredStaticIp : null,
+        ipMasked: maskIpAddress(ip),
       });
     } catch {
       res.status(502).json({
@@ -1189,6 +1216,9 @@ export function createApiApp() {
     const side = String(body.side ?? '').trim().toUpperCase();
     const orderType = String(body.orderType ?? 'STOP_LIMIT').trim().toUpperCase();
     const requestedMode = String(body.mode ?? 'paper').trim().toLowerCase() === 'live' ? 'live' : 'paper';
+    const exitLegRaw = String(body.exitLegMode ?? 'split_50_50').trim().toLowerCase();
+    const exitLegMode: 'full_target' | 'split_50_50' | 'sl_only' =
+      exitLegRaw === 'full_target' || exitLegRaw === 'sl_only' ? exitLegRaw : 'split_50_50';
     const qty = Math.round(Number(body.qty));
     const entryPrice = Number(body.entryPrice);
     const rawStopLoss = Number(body.stopLoss);
@@ -1215,22 +1245,119 @@ export function createApiApp() {
       return;
     }
 
+    const requiresTarget =
+      exitLegMode === 'full_target' || (exitLegMode === 'split_50_50' && qty >= 2);
+    const entryTick = roundTick(entryPrice);
     let stopLoss = rawStopLoss;
     let targetPrice = rawTargetPrice;
     if (requestedMode === 'paper') {
       if (!Number.isFinite(stopLoss) || stopLoss <= 0) {
-        stopLoss = round2(side === 'BUY' ? entryPrice * 0.995 : entryPrice * 1.005);
+        stopLoss = roundTick(side === 'BUY' ? entryTick * 0.995 : entryTick * 1.005);
+      } else {
+        stopLoss = roundTick(stopLoss);
       }
       if (!Number.isFinite(targetPrice) || targetPrice <= 0) {
-        const dist = Math.abs(entryPrice - stopLoss);
-        targetPrice = round2(side === 'BUY' ? entryPrice + dist * 2 : Math.max(0.05, entryPrice - dist * 2));
+        const dist = Math.abs(entryTick - stopLoss);
+        targetPrice = roundTick(
+          side === 'BUY' ? entryTick + dist * 2 : Math.max(0.05, entryTick - dist * 2)
+        );
+      } else {
+        targetPrice = roundTick(targetPrice);
       }
-    } else if (![stopLoss, targetPrice].every((n) => Number.isFinite(n) && n > 0)) {
-      res.status(400).json({ ok: false, error: 'Entry, Stop Loss, and Target must be positive prices.' });
+    } else {
+      if (body.confirmLive !== true) {
+        res.status(400).json({
+          ok: false,
+          error: 'Explicit live order confirmation is required before routing to Fyers.',
+        });
+        return;
+      }
+      if (!Number.isFinite(stopLoss) || stopLoss <= 0) {
+        res.status(400).json({ ok: false, error: 'Entry and Stop Loss must be positive prices.' });
+        return;
+      }
+      stopLoss = roundTick(stopLoss);
+      if (requiresTarget) {
+        if (!Number.isFinite(targetPrice) || targetPrice <= 0) {
+          res.status(400).json({ ok: false, error: 'Target must be a positive price for this exit mode.' });
+          return;
+        }
+        targetPrice = roundTick(targetPrice);
+      } else if (Number.isFinite(targetPrice) && targetPrice > 0) {
+        targetPrice = roundTick(targetPrice);
+      } else {
+        const dist = Math.abs(entryTick - stopLoss);
+        targetPrice = roundTick(
+          side === 'BUY' ? entryTick + dist * 2 : Math.max(0.05, entryTick - dist * 2)
+        );
+      }
+
+      if (side === 'BUY' && stopLoss >= entryTick) {
+        res.status(400).json({
+          ok: false,
+          error: 'For BUY orders, Stop Loss must be below Entry.',
+        });
+        return;
+      }
+      if (side === 'SELL' && stopLoss <= entryTick) {
+        res.status(400).json({
+          ok: false,
+          error: 'For SELL orders, Stop Loss must be above Entry.',
+        });
+        return;
+      }
+      if (requiresTarget && side === 'BUY' && targetPrice <= entryTick) {
+        res.status(400).json({
+          ok: false,
+          error: 'For BUY orders, Target must be above Entry.',
+        });
+        return;
+      }
+      if (requiresTarget && side === 'SELL' && targetPrice >= entryTick) {
+        res.status(400).json({
+          ok: false,
+          error: 'For SELL orders, Target must be below Entry.',
+        });
+        return;
+      }
+    }
+
+    const slPoints = roundTick(Math.abs(entryTick - stopLoss));
+    const tpPoints = roundTick(Math.abs(targetPrice - entryTick));
+
+    if (requestedMode === 'live' && slPoints < 0.05) {
+      res.status(400).json({
+        ok: false,
+        error: 'Stop Loss must be at least ₹0.05 away from Entry.',
+      });
+      return;
+    }
+    if (requestedMode === 'live' && requiresTarget && tpPoints < 0.05) {
+      res.status(400).json({
+        ok: false,
+        error: 'Target must be at least ₹0.05 away from Entry.',
+      });
       return;
     }
 
-    const fingerprint = `${requestedMode}:${ticker}:${side}:${qty}:${round2(entryPrice)}`;
+    const creds = getFyersCredentials();
+    const tokenInfo = getActiveFyersToken(req);
+    if (requestedMode === 'live') {
+      if (tokenInfo.source === 'oauth' && !isAllowedRequestOrigin(req.headers.origin)) {
+        res.status(403).json({ ok: false, error: 'Forbidden origin for live broker order.' });
+        return;
+      }
+      if (!creds.clientId || !tokenInfo.accessToken) {
+        res.status(400).json({
+          ok: false,
+          error:
+            'Fyers is not connected yet. Click Fyers Connect in the top-right header first.',
+        });
+        return;
+      }
+    }
+
+    const fingerprint = `${requestedMode}:${exitLegMode}:${ticker}:${side}:${qty}:${entryTick}`;
     const lastSent = recentOrderFingerprints.get(fingerprint);
     if (lastSent && Date.now() - lastSent < ORDER_DEDUP_MS) {
       res.status(429).json({
@@ -1242,16 +1369,75 @@ export function createApiApp() {
     recentOrderFingerprints.set(fingerprint, Date.now());
 
     const fyersSymbol = toFyersSymbol(ticker);
-    const fyersPayload = buildFyersOrderPayload({
-      fyersSymbol,
-      side,
-      orderType,
-      qty,
-      entryPrice,
-    });
+    const legs: { label: string; payload: Record<string, unknown> }[] = [];
+    if (exitLegMode === 'split_50_50' && qty >= 2) {
+      const bookQty = Math.floor(qty / 2);
+      const runnerQty = qty - bookQty;
+      legs.push({
+        label: `50% Target (${bookQty} qty)`,
+        payload: buildFyersOrderPayload({
+          fyersSymbol,
+          side,
+          orderType,
+          qty: bookQty,
+          entryPrice: entryTick,
+          slPoints,
+          tpPoints,
+        }),
+      });
+      legs.push({
+        label: `50% Runner (${runnerQty} qty)`,
+        payload: buildFyersOrderPayload({
+          fyersSymbol,
+          side,
+          orderType,
+          qty: runnerQty,
+          entryPrice: entryTick,
+          slPoints,
+          tpPoints: 0, // No TP leg so runner holds past 1:2 with SL trailed to cost
+        }),
+      });
+    } else if (exitLegMode === 'sl_only' || (exitLegMode === 'split_50_50' && qty === 1)) {
+      legs.push({
+        label: `SL Only (${qty} qty)`,
+        payload: buildFyersOrderPayload({
+          fyersSymbol,
+          side,
+          orderType,
+          qty,
+          entryPrice: entryTick,
+          slPoints,
+          tpPoints: 0,
+        }),
+      });
+    } else {
+      legs.push({
+        label: `Full Exit (${qty} qty)`,
+        payload: buildFyersOrderPayload({
+          fyersSymbol,
+          side,
+          orderType,
+          qty,
+          entryPrice: entryTick,
+          slPoints,
+          tpPoints,
+        }),
+      });
+    }
+
+    const fyersPayload =
+      legs.length === 1
+        ? legs[0].payload
+        : { splitOrders: legs.map((l) => ({ leg: l.label, ...l.payload })) };
     const ist = getIstNowParts();
 
     if (requestedMode === 'paper') {
+      const modeNote =
+        exitLegMode === 'split_50_50' && qty >= 2
+          ? `Split 50/50 (${Math.floor(qty / 2)} qty SL+Target, ${qty - Math.floor(qty / 2)} qty SL-only runner).`
+          : exitLegMode === 'sl_only' || (exitLegMode === 'split_50_50' && qty === 1)
+          ? 'SL-only leg (no TP attached — manual 50% book / runner trail).'
+          : 'Full exit leg (SL + 1:2 Target attached).';
       const record: BrokerOrderRecord = {
         id: `ORD-${Date.now().toString(36).toUpperCase()}`,
         createdAtIst: `${ist.dateStr} ${ist.timeHms} IST`,
@@ -1261,12 +1447,15 @@ export function createApiApp() {
         side,
         orderType,
         qty,
-        entryPrice: round2(entryPrice),
-        stopLoss: round2(stopLoss),
-        targetPrice: round2(targetPrice),
+        entryPrice: entryTick,
+        stopLoss,
+        targetPrice,
+        slPoints,
+        tpPoints: exitLegMode === 'sl_only' ? 0 : tpPoints,
+        exitLegMode,
         status: 'PAPER_PLACED',
         brokerOrderId: `SIM-${Math.floor(100000 + Math.random() * 899999)}`,
-        brokerMessage: 'Recorded in server paper ledger. Set Fyers env secrets to route live.',
+        brokerMessage: modeNote,
         fyersPayload,
       };
       orderLedger.unshift(record);
@@ -1275,33 +1464,40 @@ export function createApiApp() {
       return;
     }
 
-    const creds = getFyersCredentials();
-    const tokenInfo = getActiveFyersToken(req);
-    if (tokenInfo.source === 'oauth' && !isAllowedRequestOrigin(req.headers.origin)) {
-      res.status(403).json({ ok: false, error: 'Forbidden origin for live broker order.' });
-      return;
-    }
-    if (!creds.clientId || !tokenInfo.accessToken) {
-      res.status(400).json({
-        ok: false,
-        error:
-          'Fyers is not connected yet. Open the Orders tab and click Connect with Fyers, or add FYERS_CLIENT_ID and FYERS_ACCESS_TOKEN in server environment variables.',
-      });
-      return;
-    }
-
     try {
-      const fyersResp = await fyersFetch(`${FYERS_API_HOST}/api/v3/orders/sync`, {
-        method: 'POST',
-        headers: {
-          Authorization: `${creds.clientId}:${tokenInfo.accessToken}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify(fyersPayload),
-        signal: AbortSignal.timeout(12_000),
-      });
-      const data = (await fyersResp.json()) as { s?: string; id?: string; message?: string };
-      const succeeded = fyersResp.ok && data.s === 'ok';
+      const submittedIds: string[] = [];
+      const legNotes: string[] = [];
+      let allOk = true;
+
+      for (let i = 0; i < legs.length; i++) {
+        const leg = legs[i];
+        const fyersResp = await fyersFetch(`${FYERS_API_HOST}/api/v3/orders/sync`, {
+          method: 'POST',
+          headers: {
+            Authorization: `${creds.clientId}:${tokenInfo.accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(leg.payload),
+          signal: AbortSignal.timeout(12_000),
+        });
+        const data = (await fyersResp.json()) as { s?: string; id?: string; message?: string };
+        const legOk = fyersResp.ok && data.s === 'ok';
+        if (legOk) {
+          if (data.id) submittedIds.push(data.id);
+          legNotes.push(`${leg.label}: OK${data.id ? ` (${data.id})` : ''}`);
+        } else {
+          allOk = false;
+          const errMsg = data.message || `Rejected (HTTP ${fyersResp.status})`;
+          legNotes.push(`${leg.label}: ${errMsg}`);
+          break; // Stop immediately if first leg fails so we never send orphan runner orders
+        }
+      }
+
+      const succeeded = allOk && submittedIds.length === legs.length;
+      const brokerMessage =
+        submittedIds.length > 0 && !succeeded
+          ? `PARTIAL SUBMIT — check Fyers terminal immediately! ${legNotes.join(' | ')}`
+          : legNotes.join(' | ');
 
       const record: BrokerOrderRecord = {
         id: `ORD-${Date.now().toString(36).toUpperCase()}`,
@@ -1312,17 +1508,25 @@ export function createApiApp() {
         side,
         orderType,
         qty,
-        entryPrice: round2(entryPrice),
-        stopLoss: round2(stopLoss),
-        targetPrice: round2(targetPrice),
+        entryPrice: entryTick,
+        stopLoss,
+        targetPrice,
+        slPoints,
+        tpPoints: exitLegMode === 'sl_only' ? 0 : tpPoints,
+        exitLegMode,
+        brokerOrderIds: submittedIds.length > 0 ? submittedIds : undefined,
         status: succeeded ? 'FYERS_SUBMITTED' : 'FYERS_FAILED',
-        brokerOrderId: data.id,
-        brokerMessage: data.message || (succeeded ? 'Submitted to Fyers API v3.' : 'Fyers rejected order.'),
+        brokerOrderId: submittedIds.length > 0 ? submittedIds.join(' / ') : undefined,
+        brokerMessage,
         fyersPayload,
       };
       orderLedger.unshift(record);
       if (orderLedger.length > 100) orderLedger.length = 100;
-      res.status(succeeded ? 200 : 502).json({ ok: succeeded, order: record });
+      res.status(succeeded ? 200 : 502).json({
+        ok: succeeded,
+        error: succeeded ? undefined : brokerMessage,
+        order: record,
+      });
     } catch {
       res.status(502).json({
         ok: false,
