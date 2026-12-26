@@ -30,6 +30,7 @@ import {
 } from '../types/strategy';
 import { CandlestickChart } from './CandlestickChart';
 import { CopyAtmBar } from './CopyAtmBar';
+import { OptionCandlestickChart } from './OptionCandlestickChart';
 import { ActiveOptionState, OptionCapitalCalculator } from './OptionCapitalCalculator';
 
 interface StockDetailViewProps {
@@ -330,7 +331,25 @@ export function StockDetailView({
         </p>
       </section>
 
-      {/* 4-Card Exact Trade Plan (with % vs Capital & Stock Move %) */}
+      {/* Option Price, Capital, Targets & SL Breakdown (Top) */}
+      <OptionCapitalCalculator
+        ticker={snapshot.ticker}
+        spotPrice={snapshot.currentPrice}
+        entryPrice={entry}
+        stopLoss={sl}
+        targetPrice={target}
+        equityQty={qty}
+        bias={scan.bias}
+        isFno={isFno}
+        status={snapshot.status}
+        bookedHalf={snapshot.bookedHalf}
+        realizedPnl={snapshot.realizedPnl}
+        qtyInitial={snapshot.qtyInitial}
+        qtyRemaining={snapshot.qtyRemaining}
+        onOptionStateChange={handleOptionStateChange}
+      />
+
+      {/* 4-Card Exact Trade Plan (Directly above Spot Chart) */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <div className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-1">
           <div className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -381,43 +400,45 @@ export function StockDetailView({
         </div>
       </div>
 
-      {/* Option Price, Capital, Targets & SL Breakdown */}
-      <OptionCapitalCalculator
-        ticker={snapshot.ticker}
-        spotPrice={snapshot.currentPrice}
-        entryPrice={entry}
-        stopLoss={sl}
-        targetPrice={target}
-        equityQty={qty}
-        bias={scan.bias}
-        isFno={isFno}
-        status={snapshot.status}
-        bookedHalf={snapshot.bookedHalf}
-        realizedPnl={snapshot.realizedPnl}
-        qtyInitial={snapshot.qtyInitial}
-        qtyRemaining={snapshot.qtyRemaining}
-        onOptionStateChange={handleOptionStateChange}
-      />
-
-      {/* Main Chart + Stock-Specific Timeline & Checklist */}
+      {/* Main Spot Chart + F&O Option Chart + Stock-Specific Timeline & Checklist */}
       <div className="grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_340px] gap-6 items-start">
-        <section className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 min-w-0">
-          <div className="flex flex-wrap items-baseline justify-between gap-2">
-            <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-              5-Minute Price &amp; Volume Chart ({scan.sessionDate})
-            </h2>
-            <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
-              {snapshot.evaluatedCandles.length} bars loaded
-            </span>
-          </div>
+        <div className="space-y-6 min-w-0">
+          <section className="p-4 sm:p-5 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3 min-w-0">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                5-Minute Spot Price &amp; Volume Chart ({scan.sessionDate})
+              </h2>
+              <span className="text-xs font-mono text-slate-500 dark:text-slate-400">
+                {snapshot.evaluatedCandles.length} bars loaded
+              </span>
+            </div>
 
-          <CandlestickChart
-            snapshot={snapshot}
-            bias={scan.bias}
-            emaPeriod={config.emaPeriod}
-            fullLength={Math.max(snapshot.evaluatedCandles.length, 40)}
-          />
-        </section>
+            <CandlestickChart
+              snapshot={snapshot}
+              bias={scan.bias}
+              emaPeriod={config.emaPeriod}
+              fullLength={Math.max(snapshot.evaluatedCandles.length, 40)}
+            />
+          </section>
+
+          {isFno && atmStrike > 0 && (
+            <OptionCandlestickChart
+              snapshot={snapshot}
+              ticker={snapshot.ticker}
+              atmStrike={atmStrike}
+              optionType={optionSide}
+              ivPct={activeIvPct}
+              delta={activeOption?.delta ?? (optionSide === 'PE' ? -0.5 : 0.5)}
+              emaPeriod={config.emaPeriod}
+              entryPrice={entry}
+              stopLoss={sl}
+              targetPrice={target}
+              activePremium={activeOption?.premium ?? 0}
+              usingCustomPremium={activeOption?.usingCustomPremium ?? false}
+              source={activeOption?.source ?? 'bs_estimate'}
+            />
+          )}
+        </div>
 
         <aside className="space-y-5">
           {/* Strategy Checklist */}
