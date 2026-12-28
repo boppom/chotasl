@@ -143,12 +143,40 @@ export function formatStrikeLabel(strike: number): string {
   return Number.isInteger(strike) ? String(strike) : strike.toFixed(1);
 }
 
+const IST_OFFSET_MS = 19_800_000;
+const MONTH_SHORT_NAMES = [
+  'JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN',
+  'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC',
+] as const;
+
+function getLastThursdayUtc(year: number, monthIndex: number): Date {
+  const lastDay = new Date(Date.UTC(year, monthIndex + 1, 0));
+  const diff = (lastDay.getUTCDay() - 4 + 7) % 7;
+  lastDay.setUTCDate(lastDay.getUTCDate() - diff);
+  return lastDay;
+}
+
+export function getTargetExpiryMonthShort(now = new Date()): string {
+  const istNow = new Date(now.getTime() + IST_OFFSET_MS);
+  const year = istNow.getUTCFullYear();
+  const month = istNow.getUTCMonth();
+  const day = istNow.getUTCDate();
+  const todayIstUtc = Date.UTC(year, month, day);
+  const currentExp = getLastThursdayUtc(year, month);
+  // From 22nd of every month (IST) onward, select next month's expiry contract
+  const targetMonth =
+    day >= 22 || currentExp.getTime() <= todayIstUtc ? (month + 1) % 12 : month;
+  return MONTH_SHORT_NAMES[targetMonth];
+}
+
 export function formatOptionCopyText(
   ticker: string,
   strike: number,
-  optionType: 'CE' | 'PE'
+  optionType: 'CE' | 'PE',
+  now = new Date()
 ): string {
-  return `${cleanTickerName(ticker)} ${formatStrikeLabel(strike)} ${optionType}`;
+  const expiryMonth = getTargetExpiryMonthShort(now);
+  return `${cleanTickerName(ticker)} ${expiryMonth} ${formatStrikeLabel(strike)} ${optionType}`;
 }
 
 export async function copyToClipboard(text: string): Promise<boolean> {

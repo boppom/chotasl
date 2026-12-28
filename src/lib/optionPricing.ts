@@ -136,17 +136,47 @@ function getLastThursday(year: number, monthIndex: number): Date {
   return lastDay;
 }
 
-export function getNextMonthlyExpiry(now = new Date()): { dateStr: string; dteDays: number } {
-  const year = now.getUTCFullYear();
-  const month = now.getUTCMonth();
+const IST_OFFSET_MS = 19_800_000; // UTC+05:30 (no DST)
+const MONTH_SHORT_NAMES = [
+  'JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN',
+  'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC',
+] as const;
+
+export const EXPIRY_ROLLOVER_DAY_IST = 22;
+
+export interface MonthlyExpiryInfo {
+  dateStr: string;
+  dteDays: number;
+  monthShort: string;
+  yearShort: string;
+  isNextMonthRollover: boolean;
+}
+
+export function getNextMonthlyExpiry(now = new Date()): MonthlyExpiryInfo {
+  const istNow = new Date(now.getTime() + IST_OFFSET_MS);
+  const year = istNow.getUTCFullYear();
+  const month = istNow.getUTCMonth();
+  const day = istNow.getUTCDate();
+  const todayIstUtc = Date.UTC(year, month, day);
+
   let exp = getLastThursday(year, month);
-  const todayUtc = Date.UTC(year, month, now.getUTCDate());
-  if (exp.getTime() <= todayUtc) {
-    exp = getLastThursday(month === 11 ? year + 1 : year, (month + 1) % 12);
+  let targetYear = year;
+  let targetMonth = month;
+  let isNextMonthRollover = false;
+
+  // From the 22nd of every month (IST) onward—or once current expiry passes—roll to next month
+  if (day >= EXPIRY_ROLLOVER_DAY_IST || exp.getTime() <= todayIstUtc) {
+    targetYear = month === 11 ? year + 1 : year;
+    targetMonth = (month + 1) % 12;
+    exp = getLastThursday(targetYear, targetMonth);
+    isNextMonthRollover = true;
   }
-  const dteDays = Math.max(1, Math.round((exp.getTime() - todayUtc) / 86_400_000));
+
+  const dteDays = Math.max(1, Math.round((exp.getTime() - todayIstUtc) / 86_400_000));
   const dateStr = exp.toISOString().slice(0, 10);
-  return { dateStr, dteDays };
+  const monthShort = MONTH_SHORT_NAMES[targetMonth];
+  const yearShort = String(targetYear).slice(-2);
+  return { dateStr, dteDays, monthShort, yearShort, isNextMonthRollover };
 }
 
 export interface OptionEstimate {

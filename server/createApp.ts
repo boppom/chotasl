@@ -33,7 +33,7 @@ import {
   type MultiDaySymbolSeries,
   runHistoricalBacktest,
 } from '../src/lib/backtestEngine.js';
-import { estimateBlackScholesOption } from '../src/lib/optionPricing.js';
+import { estimateBlackScholesOption, getNextMonthlyExpiry } from '../src/lib/optionPricing.js';
 import { evaluateStockReplay } from '../src/lib/replayEngine.js';
 import {
   type AlertKind,
@@ -1152,51 +1152,89 @@ export function createApiApp() {
       return;
     }
 
+    const targetExpiry = getNextMonthlyExpiry();
+    const targetYearMonth = targetExpiry.dateStr.slice(0, 7); // YYYY-MM
+
+    const parseFyersExpiryYearMonth = (rawDate?: string): string | null => {
+      if (!rawDate) return null;
+      const s = rawDate.trim();
+      const isoMatch = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (isoMatch) return `${isoMatch[1]}-${isoMatch[2]}`;
+      const dmyMatch = s.match(/^(\d{2})-(\d{2})-(\d{4})$/);
+      if (dmyMatch) return `${dmyMatch[3]}-${dmyMatch[2]}`;
+      return null;
+    };
+
     const creds = getFyersCredentials();
     const tokenInfo = getActiveFyersToken(req);
     if (creds.clientId && tokenInfo.accessToken) {
       try {
         const fyersSym = toFyersSymbol(ticker);
-        const url = new URL('https://api-t1.fyers.in/data/options-chain-v3');
-        url.searchParams.set('symbol', fyersSym);
-        url.searchParams.set('strikecount', '5');
-        const fResp = await fyersFetch(url.toString(), {
-          headers: { Authorization: `${creds.clientId}:${tokenInfo.accessToken}` },
-          signal: AbortSignal.timeout(8000),
-        });
-        if (fResp.ok) {
-          const json = (await fResp.json()) as {
+        const fetchChain = async (expiryTimestamp?: string) => {
+          const url = new URL('https://api-t1.fyers.in/data/options-chain-v3');
+          url.searchParams.set('symbol', fyersSym);
+          url.searchParams.set('strikecount', '5');
+          if (expiryTimestamp) url.searchParams.set('timestamp', expiryTimestamp);
+          const fResp = await fyersFetch(url.toString(), {
+            headers: { Authorization: `${creds.clientId}:${tokenInfo.accessToken}` },
+            signal: AbortSignal.timeout(8000),
+          });
+          if (!fResp.ok) return null;
+          return (await fResp.json()) as {
             data?: {
-              expiryData?: { date?: string }[];
+              expiryData?: { date?: string; expiry?: string | number; timestamp?: string | number }[];
               optionsChain?: { strike_price?: number; option_type?: string; ltp?: number }[];
             };
           };
-          const chain = json.data?.optionsChain ?? [];
-          const hit = chain.find(
-            (row) =>
-              Math.abs(Number(row.strike_price) - strike) < 0.01 &&
-              String(row.option_type ?? '').toUpperCase() === optType &&
-              Number(row.ltp) > 0
-          );
-          if (hit) {
-            const est = estimateBlackScholesOption(spot, strike, optType, ivPct / 100);
-            res.json({
-              ok: true,
-              ticker,
-              strike,
-              optionType: optType,
-              premium: round2(Number(hit.ltp)),
-              delta: est.delta,
-              dteDays: est.dteDays,
-              expiryDate: json.data?.expiryData?.[0]?.date ?? est.expiryDate,
-              ivPct: est.ivPct,
-              source: 'fyers_live',
-            });
-            return;
+        };
+
+        let json = await fetchChain();
+        const expiryList = json?.data?.expiryData ?? [];
+        const matchedExpiry = expiryList.find(
+          (item) => parseFyersExpiryYearMonth(item.date) === targetYearMonth
+        );
+        const nearestYm = parseFyersExpiryYearMonth(expiryList[0]?.date);
+        const matchedTsRaw = matchedExpiry?.expiry ?? matchedExpiry?.timestamp;
+        const matchedTs = matchedTsRaw != null ? String(matchedTsRaw).trim() : '';
+
+        // From the 22nd IST onward, re-fetch Fyers option chain for the next-month expiry
+        let activeExpiryYm = nearestYm;
+        if (matchedExpiry && nearestYm !== targetYearMonth && matchedTs) {
+          const nextJson = await fetchChain(matchedTs);
+          if (nextJson) {
+            json = nextJson;
+            activeExpiryYm = targetYearMonth;
           }
         }
+        const chain = json?.data?.optionsChain ?? [];
+        const hit =
+          activeExpiryYm === targetYearMonth
+            ? chain.find(
+                (row) =>
+                  Math.abs(Number(row.strike_price) - strike) < 0.01 &&
+                  String(row.option_type ?? '').toUpperCase() === optType &&
+                  Number(row.ltp) > 0
+              )
+            : undefined;
+
+        if (hit) {
+          const est = estimateBlackScholesOption(spot, strike, optType, ivPct / 100);
+          res.json({
+            ok: true,
+            ticker,
+            strike,
+            optionType: optType,
+            premium: round2(Number(hit.ltp)),
+            delta: est.delta,
+            dteDays: est.dteDays,
+            expiryDate: matchedExpiry?.date ?? est.expiryDate,
+            ivPct: est.ivPct,
+            source: 'fyers_live',
+          });
+          return;
+        }
       } catch {
-        // Fall through to Black-Scholes estimate cleanly
+        // Fall through to Black-Scholes estimate for the target monthly expiry
       }
     }
 
