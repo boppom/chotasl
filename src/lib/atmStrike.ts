@@ -133,8 +133,15 @@ export function getStrikeChoices(
   const step = getStrikeStep(ticker, price);
   const atm = computeAtmStrike(ticker, price);
   const defaultOptionType: 'CE' | 'PE' = bias === 'SHORT' ? 'PE' : 'CE';
-  const strikes = [-2, -1, 0, 1, 2].map((offset) =>
-    Number(Math.max(step, atm + offset * step).toFixed(2))
+  if (atm <= 0 || step <= 0) {
+    return { atm: 0, step, defaultOptionType, strikes: [] };
+  }
+  const strikes = Array.from(
+    new Set(
+      [-2, -1, 0, 1, 2]
+        .map((offset) => Number((atm + offset * step).toFixed(2)))
+        .filter((s) => s > 0)
+    )
   );
   return { atm, step, defaultOptionType, strikes };
 }
@@ -144,29 +151,110 @@ export function formatStrikeLabel(strike: number): string {
 }
 
 const IST_OFFSET_MS = 19_800_000;
+const DAY_MS = 86_400_000;
 const MONTH_SHORT_NAMES = [
   'JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN',
   'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC',
 ] as const;
 
-function getLastThursdayUtc(year: number, monthIndex: number): Date {
+// Roll over to next month when fewer than 6 trading days remain (0–5, with expiry day = 0)
+export const EXPIRY_ROLLOVER_TRADING_DAYS = 6;
+
+// Fixed annual NSE market holidays (MM-DD)
+const FIXED_NSE_HOLIDAYS_MM_DD = new Set([
+  '01-26', // Republic Day
+  '05-01', // Maharashtra Day
+  '08-15', // Independence Day
+  '10-02', // Gandhi Jayanti
+  '12-25', // Christmas
+]);
+
+function isNseTradingDayUtc(utcMs: number): boolean {
+  const dt = new Date(utcMs);
+  const dow = dt.getUTCDay();
+  if (dow === 0 || dow === 6) return false;
+  const mm = String(dt.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(dt.getUTCDate()).padStart(2, '0');
+  return !FIXED_NSE_HOLIDAYS_MM_DD.has(`${mm}-${dd}`);
+}
+
+/**
+ * NSE monthly F&O expiry (effective Sep 2025): last Tuesday of the month,
+ * shifted to the preceding trading day if it falls on a fixed NSE holiday.
+ */
+export function getMonthlyExpiryUtc(year: number, monthIndex: number): Date {
   const lastDay = new Date(Date.UTC(year, monthIndex + 1, 0));
-  const diff = (lastDay.getUTCDay() - 4 + 7) % 7;
+  const diff = (lastDay.getUTCDay() - 2 + 7) % 7; // 2 = Tuesday
   lastDay.setUTCDate(lastDay.getUTCDate() - diff);
+  while (!isNseTradingDayUtc(lastDay.getTime())) {
+    lastDay.setUTCDate(lastDay.getUTCDate() - 1);
+  }
   return lastDay;
 }
 
-export function getTargetExpiryMonthShort(now = new Date()): string {
+export function getIstTodayUtcMs(now = new Date()): number {
   const istNow = new Date(now.getTime() + IST_OFFSET_MS);
-  const year = istNow.getUTCFullYear();
-  const month = istNow.getUTCMonth();
-  const day = istNow.getUTCDate();
-  const todayIstUtc = Date.UTC(year, month, day);
-  const currentExp = getLastThursdayUtc(year, month);
-  // From 22nd of every month (IST) onward, select next month's expiry contract
-  const targetMonth =
-    day >= 22 || currentExp.getTime() <= todayIstUtc ? (month + 1) % 12 : month;
-  return MONTH_SHORT_NAMES[targetMonth];
+  return Date.UTC(istNow.getUTCFullYear(), istNow.getUTCMonth(), istNow.getUTCDate());
+}
+
+/**
+ * Counts trading sessions (Mon–Fri, excluding fixed NSE holidays) strictly after `fromUtcMs`
+ * up to and including `expiryUtcMs`, so expiry day itself returns 0.
+ * Returns -1 when `expiryUtcMs` is already in the past.
+ */
+export function countTradingDaysToExpiry(fromUtcMs: number, expiryUtcMs: number): number {
+  if (expiryUtcMs < fromUtcMs) return -1;
+  if (expiryUtcMs === fromUtcMs) return 0;
+
+  let tradingDays = 0;
+  for (let t = fromUtcMs + DAY_MS; t <= expiryUtcMs; t += DAY_MS) {
+    if (isNseTradingDayUtc(t)) tradingDays++;
+  }
+  return tradingDays;
+}
+
+export interface MonthlyExpiryInfo {
+  dateStr: string;
+  dteDays: number;
+  tradingDaysToExpiry: number;
+  monthShort: string;
+  yearShort: string;
+  isNextMonthRollover: boolean;
+}
+
+export function resolveTargetMonthlyExpiry(now = new Date()): MonthlyExpiryInfo {
+  const todayIstUtc = getIstTodayUtcMs(now);
+  const todayDate = new Date(todayIstUtc);
+  const year = todayDate.getUTCFullYear();
+  const month = todayDate.getUTCMonth();
+
+  let exp = getMonthlyExpiryUtc(year, month);
+  let targetYear = year;
+  let targetMonth = month;
+  let isNextMonthRollover = false;
+
+  const remainingTradingDays = countTradingDaysToExpiry(todayIstUtc, exp.getTime());
+  if (remainingTradingDays < EXPIRY_ROLLOVER_TRADING_DAYS) {
+    targetYear = month === 11 ? year + 1 : year;
+    targetMonth = (month + 1) % 12;
+    exp = getMonthlyExpiryUtc(targetYear, targetMonth);
+    isNextMonthRollover = true;
+  }
+
+  const dteDays = Math.max(1, Math.round((exp.getTime() - todayIstUtc) / DAY_MS));
+  const tradingDaysToExpiry = Math.max(0, countTradingDaysToExpiry(todayIstUtc, exp.getTime()));
+  return {
+    dateStr: exp.toISOString().slice(0, 10),
+    dteDays,
+    tradingDaysToExpiry,
+    monthShort: MONTH_SHORT_NAMES[targetMonth],
+    yearShort: String(targetYear).slice(-2),
+    isNextMonthRollover,
+  };
+}
+
+export function getTargetExpiryMonthShort(now = new Date()): string {
+  return resolveTargetMonthlyExpiry(now).monthShort;
 }
 
 export function formatOptionCopyText(

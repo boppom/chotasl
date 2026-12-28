@@ -1,4 +1,11 @@
-import { cleanTickerName } from './atmStrike.js';
+import {
+  cleanTickerName,
+  EXPIRY_ROLLOVER_TRADING_DAYS,
+  resolveTargetMonthlyExpiry,
+  type MonthlyExpiryInfo,
+} from './atmStrike.js';
+
+export { EXPIRY_ROLLOVER_TRADING_DAYS, type MonthlyExpiryInfo };
 
 // Standard approximate NSE F&O contract lot sizes (used with editable override in UI)
 const KNOWN_LOT_SIZES: Record<string, number> = {
@@ -127,56 +134,8 @@ function normCdf(x: number): number {
   return 0.5 * (1 + sign * erf);
 }
 
-// Last Thursday of a given (year, monthIndex)
-function getLastThursday(year: number, monthIndex: number): Date {
-  const lastDay = new Date(Date.UTC(year, monthIndex + 1, 0));
-  const day = lastDay.getUTCDay(); // 0=Sun..4=Thu..6=Sat
-  const diff = (day - 4 + 7) % 7;
-  lastDay.setUTCDate(lastDay.getUTCDate() - diff);
-  return lastDay;
-}
-
-const IST_OFFSET_MS = 19_800_000; // UTC+05:30 (no DST)
-const MONTH_SHORT_NAMES = [
-  'JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN',
-  'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC',
-] as const;
-
-export const EXPIRY_ROLLOVER_DAY_IST = 22;
-
-export interface MonthlyExpiryInfo {
-  dateStr: string;
-  dteDays: number;
-  monthShort: string;
-  yearShort: string;
-  isNextMonthRollover: boolean;
-}
-
 export function getNextMonthlyExpiry(now = new Date()): MonthlyExpiryInfo {
-  const istNow = new Date(now.getTime() + IST_OFFSET_MS);
-  const year = istNow.getUTCFullYear();
-  const month = istNow.getUTCMonth();
-  const day = istNow.getUTCDate();
-  const todayIstUtc = Date.UTC(year, month, day);
-
-  let exp = getLastThursday(year, month);
-  let targetYear = year;
-  let targetMonth = month;
-  let isNextMonthRollover = false;
-
-  // From the 22nd of every month (IST) onward—or once current expiry passes—roll to next month
-  if (day >= EXPIRY_ROLLOVER_DAY_IST || exp.getTime() <= todayIstUtc) {
-    targetYear = month === 11 ? year + 1 : year;
-    targetMonth = (month + 1) % 12;
-    exp = getLastThursday(targetYear, targetMonth);
-    isNextMonthRollover = true;
-  }
-
-  const dteDays = Math.max(1, Math.round((exp.getTime() - todayIstUtc) / 86_400_000));
-  const dateStr = exp.toISOString().slice(0, 10);
-  const monthShort = MONTH_SHORT_NAMES[targetMonth];
-  const yearShort = String(targetYear).slice(-2);
-  return { dateStr, dteDays, monthShort, yearShort, isNextMonthRollover };
+  return resolveTargetMonthlyExpiry(now);
 }
 
 export interface OptionEstimate {

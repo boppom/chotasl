@@ -33,6 +33,11 @@ import {
   type MultiDaySymbolSeries,
   runHistoricalBacktest,
 } from '../src/lib/backtestEngine.js';
+import {
+  countTradingDaysToExpiry,
+  EXPIRY_ROLLOVER_TRADING_DAYS,
+  getIstTodayUtcMs,
+} from '../src/lib/atmStrike.js';
 import { estimateBlackScholesOption, getNextMonthlyExpiry } from '../src/lib/optionPricing.js';
 import { evaluateStockReplay } from '../src/lib/replayEngine.js';
 import {
@@ -1154,14 +1159,23 @@ export function createApiApp() {
 
     const targetExpiry = getNextMonthlyExpiry();
     const targetYearMonth = targetExpiry.dateStr.slice(0, 7); // YYYY-MM
+    const todayIstUtc = getIstTodayUtcMs();
 
-    const parseFyersExpiryYearMonth = (rawDate?: string): string | null => {
+    const parseFyersExpiryDate = (
+      rawDate?: string
+    ): { yearMonth: string; utcMs: number } | null => {
       if (!rawDate) return null;
       const s = rawDate.trim();
       const isoMatch = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-      if (isoMatch) return `${isoMatch[1]}-${isoMatch[2]}`;
+      if (isoMatch) {
+        const [, y, m, d] = isoMatch;
+        return { yearMonth: `${y}-${m}`, utcMs: Date.UTC(Number(y), Number(m) - 1, Number(d)) };
+      }
       const dmyMatch = s.match(/^(\d{2})-(\d{2})-(\d{4})$/);
-      if (dmyMatch) return `${dmyMatch[3]}-${dmyMatch[2]}`;
+      if (dmyMatch) {
+        const [, d, m, y] = dmyMatch;
+        return { yearMonth: `${y}-${m}`, utcMs: Date.UTC(Number(y), Number(m) - 1, Number(d)) };
+      }
       return null;
     };
 
@@ -1190,25 +1204,42 @@ export function createApiApp() {
 
         let json = await fetchChain();
         const expiryList = json?.data?.expiryData ?? [];
-        const matchedExpiry = expiryList.find(
-          (item) => parseFyersExpiryYearMonth(item.date) === targetYearMonth
-        );
-        const nearestYm = parseFyersExpiryYearMonth(expiryList[0]?.date);
+        const nearestParsed = parseFyersExpiryDate(expiryList[0]?.date);
+        const nearestYm = nearestParsed?.yearMonth ?? null;
+        const nearestTradingDays =
+          nearestParsed !== null
+            ? countTradingDaysToExpiry(todayIstUtc, nearestParsed.utcMs)
+            : null;
+        const shouldRollFromNearest =
+          nearestYm !== targetYearMonth ||
+          (nearestTradingDays !== null && nearestTradingDays < EXPIRY_ROLLOVER_TRADING_DAYS);
+
+        const matchedExpiry = expiryList.find((item) => {
+          const parsed = parseFyersExpiryDate(item.date);
+          if (!parsed) return false;
+          if (parsed.yearMonth === targetYearMonth) return true;
+          if (shouldRollFromNearest && nearestYm && parsed.yearMonth > nearestYm) {
+            return countTradingDaysToExpiry(todayIstUtc, parsed.utcMs) >= EXPIRY_ROLLOVER_TRADING_DAYS;
+          }
+          return false;
+        });
+        const matchedParsed = parseFyersExpiryDate(matchedExpiry?.date);
+        const desiredYm = matchedParsed?.yearMonth ?? targetYearMonth;
         const matchedTsRaw = matchedExpiry?.expiry ?? matchedExpiry?.timestamp;
         const matchedTs = matchedTsRaw != null ? String(matchedTsRaw).trim() : '';
 
-        // From the 22nd IST onward, re-fetch Fyers option chain for the next-month expiry
+        // Roll over to next-month Fyers option chain when < 6 trading days remain (0–5, expiry day = 0)
         let activeExpiryYm = nearestYm;
-        if (matchedExpiry && nearestYm !== targetYearMonth && matchedTs) {
+        if (matchedExpiry && shouldRollFromNearest && matchedTs) {
           const nextJson = await fetchChain(matchedTs);
           if (nextJson) {
             json = nextJson;
-            activeExpiryYm = targetYearMonth;
+            activeExpiryYm = desiredYm;
           }
         }
         const chain = json?.data?.optionsChain ?? [];
         const hit =
-          activeExpiryYm === targetYearMonth
+          activeExpiryYm === desiredYm && !(!matchedExpiry && shouldRollFromNearest)
             ? chain.find(
                 (row) =>
                   Math.abs(Number(row.strike_price) - strike) < 0.01 &&
