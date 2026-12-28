@@ -36,6 +36,8 @@ import {
 import {
   countTradingDaysToExpiry,
   EXPIRY_ROLLOVER_TRADING_DAYS,
+  formatFyersOptionSymbol,
+  formatOptionCopyText,
   getIstTodayUtcMs,
 } from '../src/lib/atmStrike.js';
 import { estimateBlackScholesOption, getNextMonthlyExpiry } from '../src/lib/optionPricing.js';
@@ -674,6 +676,7 @@ function buildFyersOrderPayload(params: {
   entryPrice: number;
   slPoints: number;
   tpPoints: number;
+  isOption?: boolean;
 }): Record<string, unknown> {
   const sideCode = params.side === 'BUY' ? 1 : -1;
   const typeCode =
@@ -686,8 +689,10 @@ function buildFyersOrderPayload(params: {
       : roundTick(
           params.orderType === 'STOP_LIMIT'
             ? params.side === 'BUY'
-              ? entryTick * 1.0005
-              : Math.max(0.05, entryTick * 0.9995)
+              ? params.isOption
+                ? Math.max(entryTick + 0.05, entryTick * 1.005)
+                : entryTick * 1.0005
+              : Math.max(0.05, params.isOption ? entryTick * 0.995 : entryTick * 0.9995)
             : entryTick
         );
 
@@ -1197,7 +1202,7 @@ export function createApiApp() {
           return (await fResp.json()) as {
             data?: {
               expiryData?: { date?: string; expiry?: string | number; timestamp?: string | number }[];
-              optionsChain?: { strike_price?: number; option_type?: string; ltp?: number }[];
+              optionsChain?: { symbol?: string; strike_price?: number; option_type?: string; ltp?: number }[];
             };
           };
         };
@@ -1250,11 +1255,13 @@ export function createApiApp() {
 
         if (hit) {
           const est = estimateBlackScholesOption(spot, strike, optType, ivPct / 100);
+          const matchedSymbol = String(hit.symbol ?? '').trim().toUpperCase();
           res.json({
             ok: true,
             ticker,
             strike,
             optionType: optType,
+            fyersSymbol: matchedSymbol || formatFyersOptionSymbol(ticker, strike, optType),
             premium: round2(Number(hit.ltp)),
             delta: est.delta,
             dteDays: est.dteDays,
@@ -1275,6 +1282,7 @@ export function createApiApp() {
       ticker,
       strike,
       optionType: optType,
+      fyersSymbol: formatFyersOptionSymbol(ticker, strike, optType),
       ...est,
     });
   });
@@ -1282,6 +1290,19 @@ export function createApiApp() {
   app.post('/api/fyers/order', async (req: Request, res: Response) => {
     const body = req.body as Record<string, unknown>;
     const ticker = String(body.ticker ?? '').trim().toUpperCase();
+    const instrumentRaw = String(body.instrument ?? 'EQUITY').trim().toUpperCase();
+    const instrument: 'EQUITY' | 'OPTION' = instrumentRaw === 'OPTION' ? 'OPTION' : 'EQUITY';
+    const isOption = instrument === 'OPTION';
+    const optionTypeRaw = String(body.optionType ?? '').trim().toUpperCase();
+    const optionType: 'CE' | 'PE' | undefined =
+      optionTypeRaw === 'CE' || optionTypeRaw === 'PE' ? optionTypeRaw : undefined;
+    const strike = Number(body.strike);
+    const lotSizeRaw = Math.round(Number(body.lotSize));
+    const lotsRaw = Math.round(Number(body.lots));
+    const expiryDateRaw = String(body.expiryDate ?? '').trim();
+    const contractLabelRaw = String(body.contractLabel ?? '').trim();
+    const requestedOptionSymbol = String(body.fyersSymbol ?? '').trim().toUpperCase();
+
     const side = String(body.side ?? '').trim().toUpperCase();
     const orderType = String(body.orderType ?? 'STOP_LIMIT').trim().toUpperCase();
     const requestedMode = String(body.mode ?? 'paper').trim().toLowerCase() === 'live' ? 'live' : 'paper';
@@ -1296,6 +1317,20 @@ export function createApiApp() {
     if (!ALL_ALLOWED_STOCK_SYMBOLS.has(ticker)) {
       res.status(400).json({ ok: false, error: 'Ticker is not in the permitted NSE stock universe.' });
       return;
+    }
+    if (isOption) {
+      if (getStockSegment(ticker) !== 'FNO') {
+        res.status(400).json({ ok: false, error: 'Options are only available for NSE F&O stocks.' });
+        return;
+      }
+      if (!optionType) {
+        res.status(400).json({ ok: false, error: 'Option type must be CE or PE.' });
+        return;
+      }
+      if (!Number.isFinite(strike) || strike <= 0) {
+        res.status(400).json({ ok: false, error: 'Option strike must be a positive number.' });
+        return;
+      }
     }
     if (side !== 'BUY' && side !== 'SELL') {
       res.status(400).json({ ok: false, error: 'Order side must be BUY or SELL.' });
@@ -1314,8 +1349,21 @@ export function createApiApp() {
       return;
     }
 
+    const effectiveLotSize =
+      isOption && Number.isInteger(lotSizeRaw) && lotSizeRaw > 0 ? lotSizeRaw : undefined;
+    const effectiveLots =
+      isOption && Number.isInteger(lotsRaw) && lotsRaw > 0
+        ? lotsRaw
+        : effectiveLotSize
+        ? Math.max(1, Math.round(qty / effectiveLotSize))
+        : undefined;
+    const canSplitHalf = isOption
+      ? effectiveLots !== undefined && effectiveLotSize !== undefined
+        ? effectiveLots >= 2
+        : qty >= 2
+      : qty >= 2;
     const requiresTarget =
-      exitLegMode === 'full_target' || (exitLegMode === 'split_50_50' && qty >= 2);
+      exitLegMode === 'full_target' || (exitLegMode === 'split_50_50' && canSplitHalf);
     const entryTick = roundTick(entryPrice);
     let stopLoss = rawStopLoss;
     let targetPrice = rawTargetPrice;
@@ -1426,7 +1474,19 @@ export function createApiApp() {
       }
     }
 
-    const fingerprint = `${requestedMode}:${exitLegMode}:${ticker}:${side}:${qty}:${entryTick}`;
+    const resolvedExpiry = isOption ? getNextMonthlyExpiry() : null;
+    const fyersOptionPattern = /^NSE:[A-Z0-9&-]+\d{2}[A-Z]{3}\d+(?:\.\d+)?(CE|PE)$/;
+    const fyersSymbol = isOption
+      ? requestedOptionSymbol && fyersOptionPattern.test(requestedOptionSymbol)
+        ? requestedOptionSymbol
+        : formatFyersOptionSymbol(ticker, strike, optionType!)
+      : toFyersSymbol(ticker);
+    const expiryDate = isOption ? expiryDateRaw || resolvedExpiry?.dateStr : undefined;
+    const contractLabel = isOption
+      ? contractLabelRaw || formatOptionCopyText(ticker, strike, optionType!)
+      : undefined;
+
+    const fingerprint = `${requestedMode}:${instrument}:${exitLegMode}:${fyersSymbol}:${side}:${qty}:${entryTick}`;
     const lastSent = recentOrderFingerprints.get(fingerprint);
     if (lastSent && Date.now() - lastSent < ORDER_DEDUP_MS) {
       res.status(429).json({
@@ -1437,11 +1497,14 @@ export function createApiApp() {
     }
     recentOrderFingerprints.set(fingerprint, Date.now());
 
-    const fyersSymbol = toFyersSymbol(ticker);
+    const bookQty =
+      isOption && effectiveLots !== undefined && effectiveLotSize !== undefined
+        ? Math.floor(effectiveLots / 2) * effectiveLotSize
+        : Math.floor(qty / 2);
+    const runnerQty = qty - bookQty;
+
     const legs: { label: string; payload: Record<string, unknown> }[] = [];
-    if (exitLegMode === 'split_50_50' && qty >= 2) {
-      const bookQty = Math.floor(qty / 2);
-      const runnerQty = qty - bookQty;
+    if (exitLegMode === 'split_50_50' && canSplitHalf && bookQty > 0 && runnerQty > 0) {
       legs.push({
         label: `50% Target (${bookQty} qty)`,
         payload: buildFyersOrderPayload({
@@ -1452,6 +1515,7 @@ export function createApiApp() {
           entryPrice: entryTick,
           slPoints,
           tpPoints,
+          isOption,
         }),
       });
       legs.push({
@@ -1464,9 +1528,10 @@ export function createApiApp() {
           entryPrice: entryTick,
           slPoints,
           tpPoints: 0, // No TP leg so runner holds past 1:2 with SL trailed to cost
+          isOption,
         }),
       });
-    } else if (exitLegMode === 'sl_only' || (exitLegMode === 'split_50_50' && qty === 1)) {
+    } else if (exitLegMode === 'sl_only' || (exitLegMode === 'split_50_50' && !canSplitHalf)) {
       legs.push({
         label: `SL Only (${qty} qty)`,
         payload: buildFyersOrderPayload({
@@ -1477,6 +1542,7 @@ export function createApiApp() {
           entryPrice: entryTick,
           slPoints,
           tpPoints: 0,
+          isOption,
         }),
       });
     } else {
@@ -1490,6 +1556,7 @@ export function createApiApp() {
           entryPrice: entryTick,
           slPoints,
           tpPoints,
+          isOption,
         }),
       });
     }
@@ -1500,17 +1567,32 @@ export function createApiApp() {
         : { splitOrders: legs.map((l) => ({ leg: l.label, ...l.payload })) };
     const ist = getIstNowParts();
 
+    const commonOptionFields = isOption
+      ? {
+          instrument: 'OPTION' as const,
+          optionType,
+          strike,
+          expiryDate,
+          contractLabel,
+          lotSize: effectiveLotSize,
+          lots: effectiveLots,
+        }
+      : { instrument: 'EQUITY' as const };
+
     if (requestedMode === 'paper') {
       const modeNote =
-        exitLegMode === 'split_50_50' && qty >= 2
-          ? `Split 50/50 (${Math.floor(qty / 2)} qty SL+Target, ${qty - Math.floor(qty / 2)} qty SL-only runner).`
-          : exitLegMode === 'sl_only' || (exitLegMode === 'split_50_50' && qty === 1)
-          ? 'SL-only leg (no TP attached — manual 50% book / runner trail).'
+        exitLegMode === 'split_50_50' && canSplitHalf && bookQty > 0 && runnerQty > 0
+          ? `Split 50/50 (${bookQty} qty SL+Target, ${runnerQty} qty SL-only runner).`
+          : exitLegMode === 'sl_only' || (exitLegMode === 'split_50_50' && !canSplitHalf)
+          ? isOption && effectiveLots === 1
+            ? '1 lot SL-only leg (cannot split below 1 lot — manual 50%/runner trail).'
+            : 'SL-only leg (no TP attached — manual 50% book / runner trail).'
           : 'Full exit leg (SL + 1:2 Target attached).';
       const record: BrokerOrderRecord = {
         id: `ORD-${Date.now().toString(36).toUpperCase()}`,
         createdAtIst: `${ist.dateStr} ${ist.timeHms} IST`,
         mode: 'paper',
+        ...commonOptionFields,
         ticker,
         fyersSymbol,
         side,
@@ -1572,6 +1654,7 @@ export function createApiApp() {
         id: `ORD-${Date.now().toString(36).toUpperCase()}`,
         createdAtIst: `${ist.dateStr} ${ist.timeHms} IST`,
         mode: 'live',
+        ...commonOptionFields,
         ticker,
         fyersSymbol,
         side,

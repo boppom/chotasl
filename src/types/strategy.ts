@@ -289,6 +289,13 @@ export interface BrokerOrderRecord {
   id: string;
   createdAtIst: string;
   mode: 'paper' | 'live';
+  instrument?: 'EQUITY' | 'OPTION';
+  optionType?: 'CE' | 'PE';
+  strike?: number;
+  expiryDate?: string;
+  contractLabel?: string;
+  lotSize?: number;
+  lots?: number;
   ticker: string;
   fyersSymbol: string;
   side: 'BUY' | 'SELL';

@@ -78,8 +78,13 @@ export function OrdersLedgerView({
       ) : (
         <div className="space-y-3">
           {orders.map((ord) => {
+            const isOpt = ord.instrument === 'OPTION';
             const clean = cleanTickerName(ord.ticker);
+            const displayLabel = isOpt ? ord.contractLabel || ord.fyersSymbol : clean;
             const m = getEquityCapitalMetrics(ord.entryPrice, ord.stopLoss, ord.targetPrice, ord.qty);
+            const capAmt = isOpt ? ord.entryPrice * ord.qty : m.marginCapital;
+            const lossPct = capAmt > 0 ? (m.lossAmt / capAmt) * 100 : 0;
+            const profitPct = capAmt > 0 ? (m.profitAmt / capAmt) * 100 : 0;
             return (
               <div
                 key={ord.id}
@@ -96,6 +101,11 @@ export function OrdersLedgerView({
                     >
                       {ord.mode === 'live' ? 'LIVE' : 'PAPER'}
                     </span>
+                    {isOpt && (
+                      <span className="font-bold text-blue-700 dark:text-sky-400">
+                        OPT
+                      </span>
+                    )}
                     <span
                       className={`font-bold ${
                         ord.side === 'BUY'
@@ -103,14 +113,14 @@ export function OrdersLedgerView({
                           : 'text-red-700 dark:text-red-400'
                       }`}
                     >
-                      {ord.side}
+                      {isOpt && ord.optionType ? `BUY ${ord.optionType}` : ord.side}
                     </span>
                     <span className="text-sm font-bold text-slate-900 dark:text-white">
-                      {clean}
+                      {displayLabel}
                     </span>
                     <button
                       type="button"
-                      onClick={() => handleCopySymbol(ord.id, ord.ticker)}
+                      onClick={() => handleCopySymbol(ord.id, isOpt ? displayLabel : ord.ticker)}
                       className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] rounded border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
                     >
                       {copiedId === ord.id ? (
@@ -141,15 +151,18 @@ export function OrdersLedgerView({
 
                 <div className="grid grid-cols-2 sm:grid-cols-6 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs font-mono tabular-nums">
                   <div>
-                    <div className="text-[10px] text-slate-400">Entry</div>
+                    <div className="text-[10px] text-slate-400">{isOpt ? 'Premium Entry' : 'Entry'}</div>
                     <div className="font-semibold text-slate-900 dark:text-white">
                       ₹{ord.entryPrice.toFixed(2)}
                     </div>
+                    {isOpt && ord.expiryDate && (
+                      <div className="text-[10px] text-slate-400">Exp {ord.expiryDate}</div>
+                    )}
                   </div>
                   <div>
-                    <div className="text-[10px] text-slate-400">Capital (5x)</div>
+                    <div className="text-[10px] text-slate-400">{isOpt ? 'Capital (Prem)' : 'Capital (5x)'}</div>
                     <div className="font-semibold text-slate-900 dark:text-white">
-                      {formatInr(m.marginCapital)}
+                      {formatInr(capAmt)}
                     </div>
                   </div>
                   <div>
@@ -160,7 +173,7 @@ export function OrdersLedgerView({
                       ₹{ord.stopLoss.toFixed(2)}
                     </div>
                     <div className="text-[10px] text-red-700/80 dark:text-red-400/80">
-                      -{formatInr(m.lossAmt)} (-{formatPct(m.lossPctOnMargin)})
+                      -{formatInr(m.lossAmt)} (-{formatPct(lossPct)})
                     </div>
                   </div>
                   <div>
@@ -175,24 +188,29 @@ export function OrdersLedgerView({
                         ? '50/50 Split'
                         : ord.exitLegMode === 'sl_only'
                         ? 'Hold Runner'
-                        : `+${formatInr(m.profitAmt)} (+${formatPct(m.profitPctOnMargin)})`}
+                        : `+${formatInr(m.profitAmt)} (+${formatPct(profitPct)})`}
                     </div>
                   </div>
                   <div>
                     <div className="text-[10px] text-slate-400">Qty</div>
                     <div className="font-semibold text-slate-900 dark:text-white">{ord.qty}</div>
+                    {isOpt && ord.lots && ord.lotSize && (
+                      <div className="text-[10px] text-slate-400">
+                        {ord.lots}L × {ord.lotSize}
+                      </div>
+                    )}
                   </div>
                   <div>
                     <div className="text-[10px] text-slate-400">Risk / Reward</div>
                     <div className="font-semibold text-slate-700 dark:text-slate-300">
-                      -{formatPct(m.lossPctOnMargin)} / +{formatPct(m.profitPctOnMargin)}
+                      -{formatPct(lossPct)} / +{formatPct(profitPct)}
                     </div>
                   </div>
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400">
                   <span className="font-mono">
-                    {ord.orderType === 'STOP_LIMIT' ? 'SL-Limit' : ord.orderType} · {ord.createdAtIst}
+                    {ord.orderType === 'STOP_LIMIT' ? 'SL-Limit' : ord.orderType} · {ord.fyersSymbol} · {ord.createdAtIst}
                   </span>
                   {ord.brokerMessage && (
                     <span

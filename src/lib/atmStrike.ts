@@ -267,6 +267,22 @@ export function formatOptionCopyText(
   return `${cleanTickerName(ticker)} ${expiryMonth} ${formatStrikeLabel(strike)} ${optionType}`;
 }
 
+/**
+ * Formats Fyers API v3 monthly NSE stock option symbol:
+ * e.g. NSE:INFY27JAN1560PE
+ */
+export function formatFyersOptionSymbol(
+  ticker: string,
+  strike: number,
+  optionType: 'CE' | 'PE',
+  now = new Date(),
+  expiryOverride?: { yearShort: string; monthShort: string }
+): string {
+  const exp = expiryOverride ?? resolveTargetMonthlyExpiry(now);
+  const strikeToken = Number.isInteger(strike) ? String(strike) : String(Number(strike.toFixed(2)));
+  return `NSE:${cleanTickerName(ticker)}${exp.yearShort}${exp.monthShort}${strikeToken}${optionType}`;
+}
+
 export async function copyToClipboard(text: string): Promise<boolean> {
   try {
     await navigator.clipboard.writeText(text);
