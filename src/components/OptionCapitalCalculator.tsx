@@ -67,8 +67,11 @@ export function OptionCapitalCalculator({
   );
 
   const [optionType, setOptionType] = useState<'CE' | 'PE'>(defaultOptionType);
-  const [lots, setLots] = useState<number>(1);
-  const [lotSize, setLotSize] = useState<number>(() => getEstimatedLotSize(ticker, spotPrice));
+  const [lots, setLots] = useState<string>('1');
+  const lotSize = useMemo(
+    () => getEstimatedLotSize(ticker, entryPrice > 0 ? entryPrice : spotPrice),
+    [ticker, entryPrice, spotPrice]
+  );
   const [ivPct, setIvPct] = useState<number>(30);
   const [customPremium, setCustomPremium] = useState<string>('');
   const [serverQuote, setServerQuote] = useState<{
@@ -81,14 +84,13 @@ export function OptionCapitalCalculator({
   } | null>(null);
   const [copiedContract, setCopiedContract] = useState(false);
 
-  // Sync side/lot size when switching stocks or when bias flips
+  // Sync side and reset user lot/LTP overrides only when switching stocks or bias flips
   useEffect(() => {
     setOptionType(defaultOptionType);
-    setLotSize(getEstimatedLotSize(ticker, spotPrice));
     setCustomPremium('');
-    setLots(1);
+    setLots('1');
     setServerQuote(null);
-  }, [ticker, defaultOptionType, spotPrice]);
+  }, [ticker, defaultOptionType]);
 
   // Query backend /api/options/quote for the auto-selected ATM strike
   useEffect(() => {
@@ -161,17 +163,21 @@ export function OptionCapitalCalculator({
     [entryPrice, stopLoss, targetPrice, equityQty]
   );
 
+  const parsedLots = Number.parseInt(lots, 10);
+  const safeLots =
+    Number.isFinite(parsedLots) && parsedLots >= 1 ? Math.min(50, parsedLots) : 1;
+
   const optionMetrics = useMemo(
     () =>
       getOptionCapitalMetrics({
         premium: activePremium,
         delta: activeEstimate.delta,
         lotSize,
-        lots,
+        lots: safeLots,
         stockSlPoints: equityMetrics.slPoints,
         stockTargetPoints: equityMetrics.targetPoints,
       }),
-    [activePremium, activeEstimate.delta, lotSize, lots, equityMetrics.slPoints, equityMetrics.targetPoints]
+    [activePremium, activeEstimate.delta, lotSize, safeLots, equityMetrics.slPoints, equityMetrics.targetPoints]
   );
 
   const isLong = bias === 'LONG';
@@ -387,28 +393,63 @@ export function OptionCapitalCalculator({
               />
             </label>
 
-            <label className="space-y-1">
-              <span className="block text-[10px] text-slate-500 dark:text-slate-400">Lot Size</span>
-              <input
-                type="number"
-                min={1}
-                value={lotSize}
-                onChange={(e) => setLotSize(Math.max(1, Number(e.target.value) || 1))}
-                className="w-full min-h-[38px] px-2 font-mono tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white"
-              />
-            </label>
+            <div className="space-y-1">
+              <span className="block text-[10px] text-slate-500 dark:text-slate-400">
+                Lot Size (Fixed)
+              </span>
+              <div
+                aria-label={`Fixed lot size ${lotSize}`}
+                className="w-full min-h-[38px] px-2.5 flex items-center font-mono tabular-nums bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-700 dark:text-slate-300 select-none"
+              >
+                {lotSize} qty
+              </div>
+            </div>
 
-            <label className="space-y-1">
-              <span className="block text-[10px] text-slate-500 dark:text-slate-400">Lots</span>
-              <input
-                type="number"
-                min={1}
-                max={50}
-                value={lots}
-                onChange={(e) => setLots(Math.max(1, Math.min(50, Number(e.target.value) || 1)))}
-                className="w-full min-h-[38px] px-2 font-mono tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white"
-              />
-            </label>
+            <div className="space-y-1">
+              <label htmlFor="calc-lots" className="block text-[10px] text-slate-500 dark:text-slate-400">
+                Lots
+              </label>
+              <div className="flex items-stretch">
+                <button
+                  type="button"
+                  aria-label="Decrease lots"
+                  onClick={() => setLots(String(Math.max(1, safeLots - 1)))}
+                  className="min-w-[32px] min-h-[38px] inline-flex items-center justify-center rounded-l-lg border border-r-0 border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 font-mono text-sm font-bold hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                >
+                  −
+                </button>
+                <input
+                  id="calc-lots"
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  value={lots}
+                  onFocus={(e) => e.currentTarget.select()}
+                  onChange={(e) => {
+                    const digits = e.target.value.replace(/\D+/g, '');
+                    if (digits === '') {
+                      setLots('');
+                      return;
+                    }
+                    const n = Number.parseInt(digits, 10);
+                    setLots(String(Math.min(50, n)));
+                  }}
+                  onBlur={() => {
+                    if (!lots || Number.parseInt(lots, 10) < 1) setLots('1');
+                    else setLots(String(Math.min(50, Number.parseInt(lots, 10))));
+                  }}
+                  className="w-full min-w-0 min-h-[38px] px-1.5 text-center font-mono tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+                />
+                <button
+                  type="button"
+                  aria-label="Increase lots"
+                  onClick={() => setLots(String(Math.min(50, safeLots + 1)))}
+                  className="min-w-[32px] min-h-[38px] inline-flex items-center justify-center rounded-r-lg border border-l-0 border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-700 dark:text-slate-200 font-mono text-sm font-bold hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                >
+                  +
+                </button>
+              </div>
+            </div>
 
             <label className="space-y-1">
               <span className="block text-[10px] text-slate-500 dark:text-slate-400">Est. IV (%)</span>

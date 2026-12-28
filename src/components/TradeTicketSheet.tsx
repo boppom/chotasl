@@ -64,7 +64,6 @@ export function TradeTicketSheet({
   const [optionType, setOptionType] = useState<'CE' | 'PE'>('CE');
   const [selectedStrike, setSelectedStrike] = useState<number>(0);
   const [lots, setLots] = useState<string>('1');
-  const [lotSize, setLotSize] = useState<string>('500');
   const [optEntry, setOptEntry] = useState<number>(0);
   const [optSl, setOptSl] = useState<number>(0);
   const [optTarget, setOptTarget] = useState<number>(0);
@@ -145,7 +144,6 @@ export function TradeTicketSheet({
     setOptionType(alert.side === 'SELL' ? 'PE' : 'CE');
     setSelectedStrike(sc.atm);
     setLots('1');
-    setLotSize(String(getEstimatedLotSize(alert.ticker, baseSpot)));
     setOptQuote(null);
     setError(null);
     setSuccessMsg(null);
@@ -235,10 +233,9 @@ export function TradeTicketSheet({
   // Order direction: Option BUY (CE or PE) is ALWAYS side='BUY'
   const effectiveSide: 'BUY' | 'SELL' = isOption ? 'BUY' : alert.side;
   const parsedLots = Number.parseInt(lots, 10);
-  const parsedLotSize = Number.parseInt(lotSize, 10);
   const parsedEqQty = Number.parseInt(eqQty, 10);
   const safeLots = Number.isFinite(parsedLots) && parsedLots >= 1 ? parsedLots : 1;
-  const safeLotSize = Number.isFinite(parsedLotSize) && parsedLotSize >= 1 ? parsedLotSize : 1;
+  const safeLotSize = getEstimatedLotSize(alert.ticker, baseSpot);
   const effectiveQty = isOption
     ? safeLots * safeLotSize
     : Number.isFinite(parsedEqQty) && parsedEqQty >= 1
@@ -807,30 +804,15 @@ export function TradeTicketSheet({
                   </div>
                 </div>
                 <div className="space-y-1">
-                  <label htmlFor="tkt-lotsize" className="block text-xs text-slate-500 dark:text-slate-400">
-                    Lot Size (Editable)
-                  </label>
-                  <input
-                    id="tkt-lotsize"
-                    type="text"
-                    inputMode="numeric"
-                    pattern="[0-9]*"
-                    value={lotSize}
-                    onFocus={(e) => e.currentTarget.select()}
-                    onChange={(e) => {
-                      const digits = e.target.value.replace(/\D+/g, '');
-                      setLotSize(digits);
-                      setConfirmLive(false);
-                    }}
-                    onBlur={() => {
-                      if (!lotSize || Number.parseInt(lotSize, 10) < 1) {
-                        setLotSize(String(getEstimatedLotSize(alert.ticker, baseSpot)));
-                      } else {
-                        setLotSize(String(Number.parseInt(lotSize, 10)));
-                      }
-                    }}
-                    className="w-full min-h-[44px] px-3 text-sm font-mono tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
-                  />
+                  <span className="block text-xs text-slate-500 dark:text-slate-400">
+                    Lot Size (Fixed)
+                  </span>
+                  <div
+                    aria-label={`Fixed lot size ${safeLotSize}`}
+                    className="w-full min-h-[44px] px-3 flex items-center text-sm font-mono tabular-nums bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg text-slate-700 dark:text-slate-300 select-none"
+                  >
+                    {safeLotSize} qty
+                  </div>
                 </div>
               </>
             ) : (
