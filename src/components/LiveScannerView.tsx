@@ -12,7 +12,12 @@ import {
 } from 'lucide-react';
 import { cleanTickerName } from '../lib/atmStrike';
 import { SECTOR_DEFINITIONS } from '../lib/nseUniverse';
-import { formatInr, formatPct, getEquityCapitalMetrics } from '../lib/optionPricing';
+import {
+  estimateOptionSignalBreakdown,
+  formatInr,
+  formatPct,
+  getEquityCapitalMetrics,
+} from '../lib/optionPricing';
 import {
   BiasMode,
   LiveScanResponse,
@@ -151,7 +156,12 @@ export function LiveScannerView({
     return `${m}:${String(s).padStart(2, '0')}`;
   };
 
-  const renderStockGroup = (title: string, subtitle: string, items: TradeSnapshot[]) => (
+  const renderStockGroup = (
+    title: string,
+    subtitle: string,
+    items: TradeSnapshot[],
+    isFnoGroup: boolean
+  ) => (
     <section className="space-y-2.5">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <div className="flex items-baseline gap-2">
@@ -159,7 +169,7 @@ export function LiveScannerView({
             {title}
           </h2>
           <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-            {items.length} stocks
+            {items.length} {isFnoGroup ? 'contracts' : 'stocks'}
           </span>
         </div>
         <span className="text-[11px] text-slate-500 dark:text-slate-400">{subtitle}</span>
@@ -183,6 +193,77 @@ export function LiveScannerView({
                 entryVal && slVal && tgtVal && qtyVal > 0
                   ? getEquityCapitalMetrics(entryVal, slVal, tgtVal, qtyVal)
                   : null;
+              const opt =
+                isFnoGroup && scan
+                  ? estimateOptionSignalBreakdown({
+                      ticker: st.ticker,
+                      spotEntry: entryVal ?? st.currentPrice,
+                      spotSl: slVal,
+                      spotTarget: tgtVal,
+                      bias: scan.bias === 'SHORT' ? 'SHORT' : 'LONG',
+                      lots: 1,
+                      bookedHalf: st.bookedHalf,
+                      isSlHit: st.status === 'SL HIT' || st.status === 'LOCKED (MAX SL)',
+                      isExited:
+                        st.status === 'EXITED (TIME)' || st.status === 'EXITED (EMA10)',
+                      realizedSpotPnl: st.realizedPnl,
+                      equityLossAmt: m?.lossAmt,
+                    })
+                  : null;
+
+              if (isFnoGroup && opt) {
+                return (
+                  <button
+                    key={st.ticker}
+                    type="button"
+                    onClick={() => onSelectDetailTicker(st.ticker)}
+                    className="w-full min-h-[72px] px-4 py-3 flex items-center justify-between gap-3 text-left active:bg-slate-50 dark:active:bg-slate-800/60 transition-colors"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <span className="text-sm font-bold font-mono text-slate-900 dark:text-white truncate">
+                          {opt.contractLabel}
+                        </span>
+                        <span
+                          className={`text-[10px] font-mono font-bold ${
+                            opt.optionType === 'CE'
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-red-700 dark:text-red-400'
+                          }`}
+                        >
+                          BUY {opt.optionType}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate font-mono tabular-nums">
+                        Cap {formatInr(opt.capitalRequired)} · Entry ₹{opt.entryPremium.toFixed(1)} · SL -{formatInr(opt.slValue)}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      <div className="text-right">
+                        <div className={`text-[11px] ${STATUS_COLORS[st.status]}`}>
+                          {st.status}
+                        </div>
+                        <div
+                          className={`text-[10px] font-mono tabular-nums ${
+                            opt.bookedValue > 0
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : opt.bookedValue < 0
+                              ? 'text-red-700 dark:text-red-400'
+                              : 'text-slate-500 dark:text-slate-400'
+                          }`}
+                        >
+                          {opt.bookedValue !== 0
+                            ? `Bkd ${opt.bookedValue > 0 ? '+' : ''}${formatInr(opt.bookedValue)}`
+                            : `T2 +${formatInr(opt.target2Value)}`}
+                        </div>
+                      </div>
+                      <ChevronRight className="w-4 h-4 text-slate-400" aria-hidden="true" />
+                    </div>
+                  </button>
+                );
+              }
+
               return (
                 <button
                   key={st.ticker}
@@ -216,9 +297,6 @@ export function LiveScannerView({
                     <div className="text-right">
                       <div className={`text-[11px] ${STATUS_COLORS[st.status]}`}>
                         {st.status}
-                        {(st.segment ?? 'FNO') === 'FNO' && scan
-                          ? ` · ${scan.bias === 'SHORT' ? 'PE' : 'CE'}`
-                          : ''}
                       </div>
                       <div className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
                         {m
@@ -235,134 +313,264 @@ export function LiveScannerView({
 
           {/* Desktop Clean Scannable Table (md+) */}
           <div className="hidden md:block overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900">
-            <table className="w-full text-xs border-collapse">
-              <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-slate-600 dark:text-slate-400">
-                  <th className="py-2.5 px-4 text-left font-medium">Stock</th>
-                  <th className="py-2.5 px-3 text-left font-medium">Sector</th>
-                  <th className="py-2.5 px-3 text-right font-medium">LTP</th>
-                  <th className="py-2.5 px-3 text-right font-medium">% Chg</th>
-                  <th className="py-2.5 px-3 text-right font-medium">Cap (5x)</th>
-                  <th className="py-2.5 px-3 text-right font-medium">Trigger</th>
-                  <th className="py-2.5 px-3 text-right font-medium">SL (Loss %)</th>
-                  <th className="py-2.5 px-3 text-right font-medium">1:2 Tgt (%)</th>
-                  <th className="py-2.5 px-3 text-right font-medium">P&amp;L (%)</th>
-                  <th className="py-2.5 px-3 text-right font-medium">Qty</th>
-                  <th className="py-2.5 px-3 text-left font-medium">Status</th>
-                  <th className="py-2.5 px-4 text-right font-medium">Details</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                {items.map((st) => {
-                  const sig = st.activeSignal;
-                  const entryVal = st.entryPrice ?? sig?.triggerPrice ?? null;
-                  const slVal = st.currentSL ?? sig?.stopLoss ?? null;
-                  const tgtVal = st.target1to2 ?? sig?.targetPrice ?? null;
-                  const qtyVal = st.qtyInitial || sig?.quantity || 0;
-                  const m =
-                    entryVal && slVal && tgtVal && qtyVal > 0
-                      ? getEquityCapitalMetrics(entryVal, slVal, tgtVal, qtyVal)
+            {isFnoGroup ? (
+              <table className="w-full text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-indigo-50/70 dark:bg-indigo-950/35 text-slate-700 dark:text-slate-300">
+                    <th className="py-2.5 px-4 text-left font-medium">Option Contract</th>
+                    <th className="py-2.5 px-3 text-left font-medium">Sector</th>
+                    <th className="py-2.5 px-3 text-right font-medium">Opt Entry</th>
+                    <th className="py-2.5 px-3 text-right font-medium">Capital (1 Lot)</th>
+                    <th className="py-2.5 px-3 text-right font-medium">SL Value</th>
+                    <th className="py-2.5 px-3 text-right font-medium">1:2 Tgt Value</th>
+                    <th className="py-2.5 px-3 text-right font-medium">Booked Value</th>
+                    <th className="py-2.5 px-3 text-right font-medium">Lot Qty</th>
+                    <th className="py-2.5 px-3 text-left font-medium">Status</th>
+                    <th className="py-2.5 px-4 text-right font-medium">Details</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                  {items.map((st) => {
+                    const sig = st.activeSignal;
+                    const entryVal = st.entryPrice ?? sig?.triggerPrice ?? null;
+                    const slVal = st.currentSL ?? sig?.stopLoss ?? null;
+                    const tgtVal = st.target1to2 ?? sig?.targetPrice ?? null;
+                    const qtyVal = st.qtyInitial || sig?.quantity || 0;
+                    const m =
+                      entryVal && slVal && tgtVal && qtyVal > 0
+                        ? getEquityCapitalMetrics(entryVal, slVal, tgtVal, qtyVal)
+                        : null;
+                    const opt = scan
+                      ? estimateOptionSignalBreakdown({
+                          ticker: st.ticker,
+                          spotEntry: entryVal ?? st.currentPrice,
+                          spotSl: slVal,
+                          spotTarget: tgtVal,
+                          bias: scan.bias === 'SHORT' ? 'SHORT' : 'LONG',
+                          lots: 1,
+                          bookedHalf: st.bookedHalf,
+                          isSlHit: st.status === 'SL HIT' || st.status === 'LOCKED (MAX SL)',
+                          isExited:
+                            st.status === 'EXITED (TIME)' || st.status === 'EXITED (EMA10)',
+                          realizedSpotPnl: st.realizedPnl,
+                          equityLossAmt: m?.lossAmt,
+                        })
                       : null;
-                  const pnlPct =
-                    m && m.marginCapital > 0 ? (st.totalPnl / m.marginCapital) * 100 : null;
-                  return (
-                    <tr
-                      key={st.ticker}
-                      onClick={() => onSelectDetailTicker(st.ticker)}
-                      className="cursor-pointer transition-colors hover:bg-blue-50/50 dark:hover:bg-slate-800/60"
-                    >
-                      <td className="py-3 px-4 font-mono font-bold text-slate-900 dark:text-white whitespace-nowrap">
-                        {cleanTickerName(st.ticker)}
-                        {(st.segment ?? 'FNO') === 'FNO' && scan && (
-                          <span
-                            className={`ml-1.5 text-[10px] font-semibold ${
-                              scan.bias === 'SHORT'
-                                ? 'text-red-700 dark:text-red-400'
-                                : 'text-emerald-700 dark:text-emerald-400'
-                            }`}
-                          >
-                            {scan.bias === 'SHORT' ? 'PE' : 'CE'}
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-3 px-3 text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                        {st.sectorName}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                        ₹{st.currentPrice.toFixed(2)}
-                      </td>
-                      <td
-                        className={`py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap ${
-                          st.pctChange >= 0
-                            ? 'text-emerald-700 dark:text-emerald-400'
-                            : 'text-red-700 dark:text-red-400'
-                        }`}
+                    return (
+                      <tr
+                        key={st.ticker}
+                        onClick={() => onSelectDetailTicker(st.ticker)}
+                        className="cursor-pointer transition-colors hover:bg-indigo-50/40 dark:hover:bg-slate-800/60"
                       >
-                        {st.pctChange > 0 ? '+' : ''}
-                        {st.pctChange.toFixed(2)}%
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
-                        {m ? formatInr(m.marginCapital) : '—'}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono tabular-nums font-medium whitespace-nowrap">
-                        {entryVal !== null ? entryVal.toFixed(2) : '—'}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono tabular-nums text-red-700 dark:text-red-400 whitespace-nowrap">
-                        {slVal !== null ? slVal.toFixed(2) : '—'}
-                        {m && (
-                          <div className="text-[10px] opacity-80">
-                            -{formatPct(m.lossPctOnMargin, 1)}
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
-                        {tgtVal !== null ? tgtVal.toFixed(2) : '—'}
-                        {m && (
-                          <div className="text-[10px] opacity-80">
-                            +{formatPct(m.profitPctOnMargin, 1)}
-                          </div>
-                        )}
-                      </td>
-                      <td
-                        className={`py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap ${
-                          st.totalPnl > 0
-                            ? 'text-emerald-700 dark:text-emerald-400'
-                            : st.totalPnl < 0
-                            ? 'text-red-700 dark:text-red-400'
-                            : 'text-slate-400'
-                        }`}
-                      >
-                        {st.totalPnl !== 0 ? (
-                          <>
-                            {st.totalPnl > 0 ? '+' : ''}
-                            {formatInr(st.totalPnl)}
-                            {pnlPct !== null && (
-                              <div className="text-[10px]">
-                                ({formatPct(pnlPct, 2, true)})
+                        <td className="py-3 px-4 font-mono font-bold text-slate-900 dark:text-white whitespace-nowrap">
+                          {opt ? opt.contractLabel : cleanTickerName(st.ticker)}
+                          {opt && (
+                            <span
+                              className={`ml-1.5 text-[10px] font-bold ${
+                                opt.optionType === 'CE'
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-red-700 dark:text-red-400'
+                              }`}
+                            >
+                              BUY {opt.optionType}
+                            </span>
+                          )}
+                          {opt && (
+                            <div className="text-[10px] font-normal text-slate-400">
+                              Exp {opt.expiryDate}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3 px-3 text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                          {st.sectorName}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums font-medium whitespace-nowrap">
+                          {opt ? `₹${opt.entryPremium.toFixed(2)}` : '—'}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums font-semibold text-slate-800 dark:text-slate-200 whitespace-nowrap">
+                          {opt ? formatInr(opt.capitalRequired) : '—'}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums text-red-700 dark:text-red-400 whitespace-nowrap">
+                          {opt ? (
+                            <>
+                              -{formatInr(opt.slValue)}
+                              <div className="text-[10px] opacity-80">
+                                @ ₹{opt.slPremium.toFixed(2)} (-{formatPct(opt.slPct, 1)})
                               </div>
-                            )}
-                          </>
-                        ) : (
-                          '—'
-                        )}
-                      </td>
-                      <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
-                        {qtyVal || '—'}
-                      </td>
-                      <td className={`py-3 px-3 whitespace-nowrap ${STATUS_COLORS[st.status]}`}>
-                        {st.status}
-                      </td>
-                      <td className="py-3 px-4 text-right whitespace-nowrap">
-                        <span className="inline-flex items-center gap-1 text-blue-700 dark:text-sky-400 font-semibold">
-                          Open
-                          <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
-                        </span>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
+                            </>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                          {opt ? (
+                            <>
+                              +{formatInr(opt.target2Value)}
+                              <div className="text-[10px] opacity-80">
+                                @ ₹{opt.target2Premium.toFixed(2)} (+{formatPct(opt.target2Pct, 1)})
+                              </div>
+                            </>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                        <td
+                          className={`py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap ${
+                            opt && opt.bookedValue > 0
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : opt && opt.bookedValue < 0
+                              ? 'text-red-700 dark:text-red-400'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {opt && opt.bookedValue !== 0 ? (
+                            <>
+                              {opt.bookedValue > 0 ? '+' : ''}
+                              {formatInr(opt.bookedValue)}
+                              <div className="text-[10px]">
+                                ({formatPct(opt.bookedPct, 1, true)})
+                              </div>
+                            </>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                          {opt ? `${opt.lotSize} (1L)` : '—'}
+                        </td>
+                        <td className={`py-3 px-3 whitespace-nowrap ${STATUS_COLORS[st.status]}`}>
+                          {st.status}
+                        </td>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          <span className="inline-flex items-center gap-1 text-blue-700 dark:text-sky-400 font-semibold">
+                            Open
+                            <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            ) : (
+              <table className="w-full text-xs border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 text-slate-600 dark:text-slate-400">
+                    <th className="py-2.5 px-4 text-left font-medium">Stock</th>
+                    <th className="py-2.5 px-3 text-left font-medium">Sector</th>
+                    <th className="py-2.5 px-3 text-right font-medium">LTP</th>
+                    <th className="py-2.5 px-3 text-right font-medium">% Chg</th>
+                    <th className="py-2.5 px-3 text-right font-medium">Cap (5x)</th>
+                    <th className="py-2.5 px-3 text-right font-medium">Trigger</th>
+                    <th className="py-2.5 px-3 text-right font-medium">SL (Loss %)</th>
+                    <th className="py-2.5 px-3 text-right font-medium">1:2 Tgt (%)</th>
+                    <th className="py-2.5 px-3 text-right font-medium">P&amp;L (%)</th>
+                    <th className="py-2.5 px-3 text-right font-medium">Qty</th>
+                    <th className="py-2.5 px-3 text-left font-medium">Status</th>
+                    <th className="py-2.5 px-4 text-right font-medium">Details</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
+                  {items.map((st) => {
+                    const sig = st.activeSignal;
+                    const entryVal = st.entryPrice ?? sig?.triggerPrice ?? null;
+                    const slVal = st.currentSL ?? sig?.stopLoss ?? null;
+                    const tgtVal = st.target1to2 ?? sig?.targetPrice ?? null;
+                    const qtyVal = st.qtyInitial || sig?.quantity || 0;
+                    const m =
+                      entryVal && slVal && tgtVal && qtyVal > 0
+                        ? getEquityCapitalMetrics(entryVal, slVal, tgtVal, qtyVal)
+                        : null;
+                    const pnlPct =
+                      m && m.marginCapital > 0 ? (st.totalPnl / m.marginCapital) * 100 : null;
+                    return (
+                      <tr
+                        key={st.ticker}
+                        onClick={() => onSelectDetailTicker(st.ticker)}
+                        className="cursor-pointer transition-colors hover:bg-blue-50/50 dark:hover:bg-slate-800/60"
+                      >
+                        <td className="py-3 px-4 font-mono font-bold text-slate-900 dark:text-white whitespace-nowrap">
+                          {cleanTickerName(st.ticker)}
+                        </td>
+                        <td className="py-3 px-3 text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                          {st.sectorName}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                          ₹{st.currentPrice.toFixed(2)}
+                        </td>
+                        <td
+                          className={`py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap ${
+                            st.pctChange >= 0
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-red-700 dark:text-red-400'
+                          }`}
+                        >
+                          {st.pctChange > 0 ? '+' : ''}
+                          {st.pctChange.toFixed(2)}%
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums text-slate-700 dark:text-slate-300 whitespace-nowrap">
+                          {m ? formatInr(m.marginCapital) : '—'}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums font-medium whitespace-nowrap">
+                          {entryVal !== null ? entryVal.toFixed(2) : '—'}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums text-red-700 dark:text-red-400 whitespace-nowrap">
+                          {slVal !== null ? slVal.toFixed(2) : '—'}
+                          {m && (
+                            <div className="text-[10px] opacity-80">
+                              -{formatPct(m.lossPctOnMargin, 1)}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                          {tgtVal !== null ? tgtVal.toFixed(2) : '—'}
+                          {m && (
+                            <div className="text-[10px] opacity-80">
+                              +{formatPct(m.profitPctOnMargin, 1)}
+                            </div>
+                          )}
+                        </td>
+                        <td
+                          className={`py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap ${
+                            st.totalPnl > 0
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : st.totalPnl < 0
+                              ? 'text-red-700 dark:text-red-400'
+                              : 'text-slate-400'
+                          }`}
+                        >
+                          {st.totalPnl !== 0 ? (
+                            <>
+                              {st.totalPnl > 0 ? '+' : ''}
+                              {formatInr(st.totalPnl)}
+                              {pnlPct !== null && (
+                                <div className="text-[10px]">
+                                  ({formatPct(pnlPct, 2, true)})
+                                </div>
+                              )}
+                            </>
+                          ) : (
+                            '—'
+                          )}
+                        </td>
+                        <td className="py-3 px-3 text-right font-mono tabular-nums whitespace-nowrap">
+                          {qtyVal || '—'}
+                        </td>
+                        <td className={`py-3 px-3 whitespace-nowrap ${STATUS_COLORS[st.status]}`}>
+                          {st.status}
+                        </td>
+                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                          <span className="inline-flex items-center gap-1 text-blue-700 dark:text-sky-400 font-semibold">
+                            Open
+                            <ChevronRight className="w-3.5 h-3.5" aria-hidden="true" />
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            )}
           </div>
         </>
       )}
@@ -643,16 +851,18 @@ export function LiveScannerView({
           <div className="space-y-8">
             {segmentFilter !== 'CASH' &&
               renderStockGroup(
-                'F&O Intraday Stocks',
-                'High-liquidity Futures & Options constituents · ATM option strike helper inside detail view',
-                visibleFno
+                'F&O Intraday Options',
+                'Est. 1-lot option entry, capital required, booked value, 1:2 target & SL values · live quote inside detail view',
+                visibleFno,
+                true
               )}
 
             {segmentFilter !== 'FNO' &&
               renderStockGroup(
                 'Stock Intraday (Cash Equity)',
                 'Momentum non-F&O cash stocks from the same top 2 sectors · one-click symbol copy inside detail view',
-                visibleCash
+                visibleCash,
+                false
               )}
           </div>
 

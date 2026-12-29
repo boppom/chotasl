@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { Bell, ChevronRight, Send, Volume2, VolumeX } from 'lucide-react';
 import { playAlertChime, requestBrowserNotificationPermission } from '../lib/alertSound';
 import { cleanTickerName } from '../lib/atmStrike';
+import { estimateOptionSignalBreakdown, formatInr, formatPct } from '../lib/optionPricing';
 import { formatVolCompact } from '../lib/replayEngine';
 import { AlertKind, TradeAlert } from '../types/strategy';
 
@@ -186,6 +187,24 @@ export function AlertsView({
             const meta = KIND_STYLE[alert.kind];
             const clean = cleanTickerName(alert.ticker);
             const isFno = (alert.segment ?? 'FNO') === 'FNO';
+            const opt =
+              isFno && alert.triggerPrice && alert.triggerPrice > 0
+                ? estimateOptionSignalBreakdown({
+                    ticker: alert.ticker,
+                    spotEntry: alert.triggerPrice,
+                    spotSl: alert.stopLoss,
+                    spotTarget: alert.targetPrice,
+                    bias: alert.side === 'SELL' ? 'SHORT' : 'LONG',
+                    lots: 1,
+                    bookedHalf: alert.kind === 'TARGET_1_2_BOOKED',
+                    isSlHit: alert.kind === 'SL_HIT' || alert.kind === 'LOCKED_MAX_SL',
+                  })
+                : null;
+            const optType = alert.side === 'SELL' ? 'PE' : 'CE';
+            const hasBookedState =
+              alert.kind === 'TARGET_1_2_BOOKED' ||
+              alert.kind === 'SL_HIT' ||
+              alert.kind === 'LOCKED_MAX_SL';
             return (
               <article
                 key={alert.id}
@@ -197,7 +216,7 @@ export function AlertsView({
                     <span className={`font-bold ${meta.cls}`}>{meta.label}</span>
                     <span aria-hidden="true" className="text-slate-400">·</span>
                     <span className="font-semibold text-slate-700 dark:text-slate-200">
-                      {isFno ? 'F&O' : 'Cash'}
+                      {isFno ? 'F&O Option' : 'Cash'}
                     </span>
                     {alert.sectorName && (
                       <>
@@ -213,52 +232,104 @@ export function AlertsView({
                     </span>
                   </div>
 
-                  <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white inline-flex items-center gap-1.5">
-                    <span>{clean}</span>
+                  <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white inline-flex flex-wrap items-center gap-1.5">
+                    <span className={isFno ? 'font-mono' : ''}>
+                      {opt ? opt.contractLabel : clean}
+                    </span>
                     <span
                       className={`text-xs font-mono ${
-                        alert.side === 'BUY'
+                        isFno
+                          ? optType === 'CE'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-red-700 dark:text-red-400'
+                          : alert.side === 'BUY'
                           ? 'text-emerald-700 dark:text-emerald-400'
                           : 'text-red-700 dark:text-red-400'
                       }`}
                     >
-                      {alert.side}
-                      {isFno ? ` · ${alert.side === 'SELL' ? 'PE' : 'CE'}` : ''}
+                      {isFno ? `BUY ${optType}` : alert.side}
                     </span>
                     <ChevronRight className="w-4 h-4 text-slate-400" aria-hidden="true" />
                   </h2>
 
-                  <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
-                    {alert.message}
-                  </p>
+                  {opt ? (
+                    <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed font-mono">
+                      Exp {opt.expiryDate} · 1 lot ({opt.lotSize} qty) · Est. Δ {opt.delta.toFixed(2)}
+                    </p>
+                  ) : (
+                    <p className="text-xs text-slate-600 dark:text-slate-400 leading-relaxed">
+                      {alert.message}
+                    </p>
+                  )}
 
                   <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-0.5 text-xs font-mono tabular-nums text-slate-700 dark:text-slate-300">
-                    {alert.candleVolume !== undefined && alert.prevLowestVolume !== undefined && (
-                      <span>
-                        Vol{' '}
-                        <strong className="text-amber-700 dark:text-amber-400">
-                          {formatVolCompact(alert.candleVolume)}
-                        </strong>{' '}
-                        &lt; {formatVolCompact(alert.prevLowestVolume)}
-                      </span>
-                    )}
-                    {alert.triggerPrice !== undefined && alert.triggerPrice > 0 && (
-                      <span>
-                        Entry <strong>₹{alert.triggerPrice.toFixed(2)}</strong>
-                      </span>
-                    )}
-                    {alert.stopLoss !== undefined && alert.stopLoss > 0 && (
-                      <span>
-                        SL{' '}
-                        <strong className="text-red-700 dark:text-red-400">
-                          ₹{alert.stopLoss.toFixed(2)}
-                        </strong>
-                      </span>
-                    )}
-                    {alert.quantity !== undefined && alert.quantity > 0 && (
-                      <span>
-                        Qty <strong>{alert.quantity}</strong>
-                      </span>
+                    {opt ? (
+                      <>
+                        <span>
+                          Opt Entry <strong>₹{opt.entryPremium.toFixed(2)}</strong>
+                        </span>
+                        <span>
+                          Capital <strong>{formatInr(opt.capitalRequired)}</strong>
+                        </span>
+                        {hasBookedState ? (
+                          <span>
+                            Booked{' '}
+                            <strong
+                              className={
+                                opt.bookedValue >= 0
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-red-700 dark:text-red-400'
+                              }
+                            >
+                              {opt.bookedValue >= 0 ? '+' : ''}
+                              {formatInr(opt.bookedValue)} ({formatPct(opt.bookedPct, 1, true)})
+                            </strong>
+                          </span>
+                        ) : (
+                          <span>
+                            1:2 Tgt{' '}
+                            <strong className="text-emerald-700 dark:text-emerald-400">
+                              +{formatInr(opt.target2Value)} (@ ₹{opt.target2Premium.toFixed(2)})
+                            </strong>
+                          </span>
+                        )}
+                        <span>
+                          SL{' '}
+                          <strong className="text-red-700 dark:text-red-400">
+                            -{formatInr(opt.slValue)} (@ ₹{opt.slPremium.toFixed(2)})
+                          </strong>
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        {alert.candleVolume !== undefined && alert.prevLowestVolume !== undefined && (
+                          <span>
+                            Vol{' '}
+                            <strong className="text-amber-700 dark:text-amber-400">
+                              {formatVolCompact(alert.candleVolume)}
+                            </strong>{' '}
+                            &lt; {formatVolCompact(alert.prevLowestVolume)}
+                          </span>
+                        )}
+                        {alert.triggerPrice !== undefined && alert.triggerPrice > 0 && (
+                          <span>
+                            Entry <strong>₹{alert.triggerPrice.toFixed(2)}</strong>
+                          </span>
+                        )}
+                        {alert.stopLoss !== undefined && alert.stopLoss > 0 && (
+                          <span>
+                            SL{' '}
+                            <strong className="text-red-700 dark:text-red-400">
+                              ₹{alert.stopLoss.toFixed(2)}
+                            </strong>
+                          </span>
+                        )}
+                        {alert.quantity !== undefined && alert.quantity > 0 && (
+                          <span>
+                            Qty <strong>{alert.quantity}</strong>
+                          </span>
+                        )}
+                      </>
                     )}
                   </div>
                 </div>

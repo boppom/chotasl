@@ -1,6 +1,8 @@
 import {
   cleanTickerName,
+  computeAtmStrike,
   EXPIRY_ROLLOVER_TRADING_DAYS,
+  formatOptionCopyText,
   resolveTargetMonthlyExpiry,
   type MonthlyExpiryInfo,
 } from './atmStrike.js';
@@ -326,6 +328,114 @@ export function getOptionCapitalMetrics(params: {
     estHalfBookPct: capitalRequired > 0 ? (estHalfBookAmt / capitalRequired) * 100 : 0,
     estLossPct: capitalRequired > 0 ? (estLossAmt / capitalRequired) * 100 : 0,
     estProfitPct: capitalRequired > 0 ? (estProfitAmt / capitalRequired) * 100 : 0,
+  };
+}
+
+export interface OptionSignalBreakdown {
+  strike: number;
+  optionType: 'CE' | 'PE';
+  contractLabel: string;
+  lotSize: number;
+  lots: number;
+  totalQty: number;
+  expiryDate: string;
+  delta: number;
+  entryPremium: number;
+  slPremium: number;
+  target1Premium: number;
+  target2Premium: number;
+  capitalRequired: number;
+  slValue: number;
+  slPct: number;
+  target1Value: number;
+  target2Value: number;
+  target2Pct: number;
+  halfBookValue: number;
+  bookedValue: number;
+  bookedPct: number;
+  hasSl: boolean;
+}
+
+export function estimateOptionSignalBreakdown(params: {
+  ticker: string;
+  spotEntry: number;
+  spotSl?: number | null;
+  spotTarget?: number | null;
+  bias: 'LONG' | 'SHORT';
+  lots?: number;
+  bookedHalf?: boolean;
+  isSlHit?: boolean;
+  isExited?: boolean;
+  realizedSpotPnl?: number;
+  equityLossAmt?: number;
+  ivAnnual?: number;
+}): OptionSignalBreakdown | null {
+  if (!Number.isFinite(params.spotEntry) || params.spotEntry <= 0) return null;
+  const strike = computeAtmStrike(params.ticker, params.spotEntry);
+  if (strike <= 0) return null;
+  const optionType: 'CE' | 'PE' = params.bias === 'SHORT' ? 'PE' : 'CE';
+  const est = estimateBlackScholesOption(
+    params.spotEntry,
+    strike,
+    optionType,
+    params.ivAnnual ?? DEFAULT_OPTION_IV
+  );
+  const lotSize = getEstimatedLotSize(params.ticker, params.spotEntry);
+  const lots = Math.max(1, Math.round(params.lots ?? 1));
+  const hasSl = Boolean(params.spotSl && params.spotSl > 0);
+  const slDist = hasSl
+    ? Math.abs(params.spotEntry - params.spotSl!)
+    : params.spotEntry * 0.005;
+  const tgtDist =
+    params.spotTarget && params.spotTarget > 0
+      ? Math.abs(params.spotTarget - params.spotEntry)
+      : slDist * 2;
+  const metrics = getOptionCapitalMetrics({
+    premium: est.premium,
+    delta: est.delta,
+    lotSize,
+    lots,
+    stockSlPoints: slDist,
+    stockTargetPoints: tgtDist,
+  });
+
+  let bookedValue = 0;
+  if (params.bookedHalf) {
+    bookedValue = metrics.estHalfBookAmt;
+  } else if (params.isSlHit) {
+    bookedValue = -metrics.estLossAmt;
+  } else if (
+    params.isExited &&
+    params.equityLossAmt &&
+    params.equityLossAmt > 0 &&
+    params.realizedSpotPnl !== undefined
+  ) {
+    bookedValue = (params.realizedSpotPnl / params.equityLossAmt) * metrics.estLossAmt;
+  }
+
+  return {
+    strike,
+    optionType,
+    contractLabel: formatOptionCopyText(params.ticker, strike, optionType),
+    lotSize,
+    lots,
+    totalQty: metrics.totalOptionQty,
+    expiryDate: est.expiryDate,
+    delta: est.delta,
+    entryPremium: metrics.premium,
+    slPremium: metrics.estOptSlPrice,
+    target1Premium: metrics.estOptT1Price,
+    target2Premium: metrics.estOptTgtPrice,
+    capitalRequired: metrics.capitalRequired,
+    slValue: metrics.estLossAmt,
+    slPct: metrics.estLossPct,
+    target1Value: metrics.estT1ProfitAmt,
+    target2Value: metrics.estProfitAmt,
+    target2Pct: metrics.estProfitPct,
+    halfBookValue: metrics.estHalfBookAmt,
+    bookedValue,
+    bookedPct: metrics.capitalRequired > 0 ? (bookedValue / metrics.capitalRequired) * 100 : 0,
+    hasSl,
   };
 }
 

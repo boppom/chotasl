@@ -325,9 +325,9 @@ export function OptionCapitalCalculator({
         </div>
       </div>
 
-      {/* F&O Option Buying Calculator (Auto ATM Strike — no strike filter) */}
+      {/* F&O Option Buying Calculator (Auto ATM Strike — distinct color card) */}
       {isFno && (
-        <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3.5">
+        <div className="p-4 sm:p-5 rounded-2xl bg-indigo-50/75 dark:bg-indigo-950/35 border border-indigo-200 dark:border-indigo-800/70 space-y-3.5">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
               Option Buying Calculator ·{' '}
