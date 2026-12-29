@@ -33,8 +33,11 @@ export const SECTOR_DEFINITIONS: SectorDefinition[] = [
     name: 'Nifty Media',
     yahooSymbol: '^CNXMEDIA',
     fyersSymbol: 'NSE:NIFTYMEDIA-INDEX',
-    foStocks: ['ZEEL.NS', 'SUNTV.NS', 'PVRINOX.NS', 'NAZARA.NS'],
-    cashStocks: ['NETWORK18.NS', 'TVTODAY.NS', 'SAREGAMA.NS', 'TIPSINDLTD.NS'],
+    foStocks: [],
+    cashStocks: [
+      'ZEEL.NS', 'SUNTV.NS', 'PVRINOX.NS', 'NAZARA.NS',
+      'NETWORK18.NS', 'TVTODAY.NS', 'SAREGAMA.NS', 'TIPSINDLTD.NS',
+    ],
   },
   {
     name: 'Nifty Auto',
