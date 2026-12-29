@@ -43,6 +43,7 @@ export function AutoTradePanel({
 }: AutoTradePanelProps) {
   const [expanded, setExpanded] = useState(false);
   const [lotsDraft, setLotsDraft] = useState<string>(String(config.lots));
+  const [maxTradesDraft, setMaxTradesDraft] = useState<string>(String(config.maxTradesPerDay));
   const fyersConnected = Boolean(fyersStatus?.configured);
   const isLiveMode = config.mode === 'live';
 
@@ -50,6 +51,12 @@ export function AutoTradePanel({
     const clamped = Math.max(1, Math.min(50, Math.round(n)));
     setLotsDraft(String(clamped));
     onUpdateConfig({ lots: clamped });
+  };
+
+  const commitMaxTrades = (n: number) => {
+    const clamped = Math.max(1, Math.min(20, Math.round(n)));
+    setMaxTradesDraft(String(clamped));
+    onUpdateConfig({ maxTradesPerDay: clamped });
   };
 
   const handlePlayClick = () => {
@@ -264,21 +271,55 @@ export function AutoTradePanel({
             </label>
 
             {/* Max Trades / Day */}
-            <label className="space-y-1">
-              <span className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
+            <div className="space-y-1">
+              <label
+                htmlFor="auto-max-trades"
+                className="block text-[10px] font-medium text-slate-500 dark:text-slate-400"
+              >
                 Max / Day
-              </span>
-              <input
-                type="number"
-                min={1}
-                max={20}
-                value={config.maxTradesPerDay}
-                onChange={(e) =>
-                  onUpdateConfig({ maxTradesPerDay: Number(e.target.value) || 5 })
-                }
-                className="w-full min-h-[38px] px-2.5 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono tabular-nums text-xs text-slate-900 dark:text-white"
-              />
-            </label>
+              </label>
+              <div className="flex items-stretch">
+                <button
+                  type="button"
+                  aria-label="Decrease max trades per day"
+                  onClick={() => commitMaxTrades(config.maxTradesPerDay - 1)}
+                  className="min-w-[30px] min-h-[38px] inline-flex items-center justify-center rounded-l-lg border border-r-0 border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 font-mono font-bold text-slate-700 dark:text-slate-200"
+                >
+                  −
+                </button>
+                <input
+                  id="auto-max-trades"
+                  type="text"
+                  inputMode="numeric"
+                  pattern="[0-9]*"
+                  value={maxTradesDraft}
+                  onFocus={(e) => e.currentTarget.select()}
+                  onChange={(e) => {
+                    const d = e.target.value.replace(/\D+/g, '');
+                    setMaxTradesDraft(d);
+                    if (d !== '') {
+                      const n = Number.parseInt(d, 10);
+                      if (Number.isFinite(n) && n >= 1) {
+                        onUpdateConfig({ maxTradesPerDay: Math.min(20, n) });
+                      }
+                    }
+                  }}
+                  onBlur={() => {
+                    const n = Number.parseInt(maxTradesDraft, 10);
+                    commitMaxTrades(Number.isFinite(n) && n >= 1 ? n : 5);
+                  }}
+                  className="w-full min-w-0 min-h-[38px] text-center font-mono tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 text-slate-900 dark:text-white"
+                />
+                <button
+                  type="button"
+                  aria-label="Increase max trades per day"
+                  onClick={() => commitMaxTrades(config.maxTradesPerDay + 1)}
+                  className="min-w-[30px] min-h-[38px] inline-flex items-center justify-center rounded-r-lg border border-l-0 border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 font-mono font-bold text-slate-700 dark:text-slate-200"
+                >
+                  +
+                </button>
+              </div>
+            </div>
           </div>
 
           {isLiveMode && (
