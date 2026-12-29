@@ -68,7 +68,7 @@ export function OptionCapitalCalculator({
 
   const [optionType, setOptionType] = useState<'CE' | 'PE'>(defaultOptionType);
   const [lots, setLots] = useState<string>('1');
-  const lotSize = useMemo(
+  const staticLotSize = useMemo(
     () => getEstimatedLotSize(ticker, entryPrice > 0 ? entryPrice : spotPrice),
     [ticker, entryPrice, spotPrice]
   );
@@ -80,8 +80,10 @@ export function OptionCapitalCalculator({
     dteDays: number;
     expiryDate: string;
     ivPct: number;
+    lotSize?: number;
     source: 'fyers_live' | 'bs_estimate';
   } | null>(null);
+  const lotSize = serverQuote?.lotSize && serverQuote.lotSize > 0 ? serverQuote.lotSize : staticLotSize;
   const [copiedContract, setCopiedContract] = useState(false);
 
   // Sync side and reset user lot/LTP overrides only when switching stocks or bias flips
@@ -113,6 +115,7 @@ export function OptionCapitalCalculator({
             dteDays: j.dteDays,
             expiryDate: j.expiryDate,
             ivPct: j.ivPct,
+            lotSize: typeof j.lotSize === 'number' && j.lotSize > 0 ? j.lotSize : undefined,
             source: j.source === 'fyers_live' ? 'fyers_live' : 'bs_estimate',
           });
         }

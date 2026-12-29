@@ -15,9 +15,10 @@ export const SECTOR_DEFINITIONS: SectorDefinition[] = [
     fyersSymbol: 'NSE:NIFTYIT-INDEX',
     foStocks: [
       'TCS.NS', 'INFY.NS', 'HCLTECH.NS', 'WIPRO.NS', 'TECHM.NS',
-      'LTIM.NS', 'PERSISTENT.NS', 'COFORGE.NS', 'MPHASIS.NS', 'LTTS.NS',
+      'LTM.NS', 'PERSISTENT.NS', 'COFORGE.NS', 'MPHASIS.NS',
+      'TATAELXSI.NS', 'KPITTECH.NS',
     ],
-    cashStocks: ['TATAELXSI.NS', 'KPITTECH.NS', 'CYIENT.NS', 'SONATSOFTW.NS', 'ZENSARTECH.NS'],
+    cashStocks: ['LTTS.NS', 'CYIENT.NS', 'SONATSOFTW.NS', 'ZENSARTECH.NS'],
   },
   {
     name: 'Nifty Pharma',
@@ -26,8 +27,9 @@ export const SECTOR_DEFINITIONS: SectorDefinition[] = [
     foStocks: [
       'SUNPHARMA.NS', 'CIPLA.NS', 'DRREDDY.NS', 'DIVISLAB.NS', 'LUPIN.NS',
       'AUROPHARMA.NS', 'BIOCON.NS', 'TORNTPHARM.NS', 'ALKEM.NS', 'GLENMARK.NS',
+      'LAURUSLABS.NS',
     ],
-    cashStocks: ['AJANTPHARM.NS', 'IPCALAB.NS', 'LAURUSLABS.NS', 'JBCHEPHARM.NS'],
+    cashStocks: ['AJANTPHARM.NS', 'IPCALAB.NS'],
   },
   {
     name: 'Nifty Media',
@@ -36,7 +38,7 @@ export const SECTOR_DEFINITIONS: SectorDefinition[] = [
     foStocks: [],
     cashStocks: [
       'ZEEL.NS', 'SUNTV.NS', 'PVRINOX.NS', 'NAZARA.NS',
-      'NETWORK18.NS', 'TVTODAY.NS', 'SAREGAMA.NS', 'TIPSINDLTD.NS',
+      'NETWORK18.NS', 'TVTODAY.NS', 'SAREGAMA.NS', 'TIPSMUSIC.NS',
     ],
   },
   {
@@ -44,10 +46,11 @@ export const SECTOR_DEFINITIONS: SectorDefinition[] = [
     yahooSymbol: '^CNXAUTO',
     fyersSymbol: 'NSE:NIFTYAUTO-INDEX',
     foStocks: [
-      'TATAMOTORS.NS', 'MARUTI.NS', 'M&M.NS', 'BAJAJ-AUTO.NS', 'EICHERMOT.NS',
+      'TMPV.NS', 'MARUTI.NS', 'M&M.NS', 'BAJAJ-AUTO.NS', 'EICHERMOT.NS',
       'HEROMOTOCO.NS', 'TVSMOTOR.NS', 'ASHOKLEY.NS', 'BHARATFORG.NS', 'MOTHERSON.NS',
+      'SONACOMS.NS', 'TIINDIA.NS',
     ],
-    cashStocks: ['SONACOMS.NS', 'TIINDIA.NS', 'APOLLOTYRE.NS', 'CEATLTD.NS'],
+    cashStocks: ['TMCV.NS', 'APOLLOTYRE.NS', 'CEATLTD.NS'],
   },
   {
     name: 'Nifty Bank',
@@ -56,8 +59,9 @@ export const SECTOR_DEFINITIONS: SectorDefinition[] = [
     foStocks: [
       'HDFCBANK.NS', 'ICICIBANK.NS', 'SBIN.NS', 'AXISBANK.NS', 'KOTAKBANK.NS',
       'INDUSINDBK.NS', 'BANKBARODA.NS', 'PNB.NS', 'FEDERALBNK.NS', 'IDFCFIRSTB.NS',
+      'RBLBANK.NS', 'CUB.NS', 'KARURVYSYA.NS',
     ],
-    cashStocks: ['RBLBANK.NS', 'CUB.NS', 'KARURVYSYA.NS', 'SOUTHBANK.NS'],
+    cashStocks: ['SOUTHBANK.NS'],
   },
   {
     name: 'Nifty Metal',
@@ -66,8 +70,9 @@ export const SECTOR_DEFINITIONS: SectorDefinition[] = [
     foStocks: [
       'TATASTEEL.NS', 'HINDALCO.NS', 'JSWSTEEL.NS', 'VEDL.NS', 'COALINDIA.NS',
       'JINDALSTEL.NS', 'NMDC.NS', 'SAIL.NS', 'NATIONALUM.NS', 'HINDZINC.NS',
+      'APLAPOLLO.NS',
     ],
-    cashStocks: ['APLAPOLLO.NS', 'RATNAMANI.NS', 'WELCORP.NS', 'JSL.NS'],
+    cashStocks: ['RATNAMANI.NS', 'WELCORP.NS', 'JSL.NS'],
   },
   {
     name: 'Nifty FMCG',
@@ -76,8 +81,9 @@ export const SECTOR_DEFINITIONS: SectorDefinition[] = [
     foStocks: [
       'ITC.NS', 'HINDUNILVR.NS', 'NESTLEIND.NS', 'BRITANNIA.NS', 'DABUR.NS',
       'GODREJCP.NS', 'MARICO.NS', 'COLPAL.NS', 'TATACONSUM.NS', 'UNITDSPR.NS',
+      'VBL.NS', 'RADICO.NS',
     ],
-    cashStocks: ['EMAMILTD.NS', 'VBL.NS', 'RADICO.NS', 'JYOTHYLAB.NS'],
+    cashStocks: ['EMAMILTD.NS', 'JYOTHYLAB.NS'],
   },
   {
     name: 'Nifty Fin Service',
@@ -86,15 +92,19 @@ export const SECTOR_DEFINITIONS: SectorDefinition[] = [
     foStocks: [
       'BAJFINANCE.NS', 'BAJAJFINSV.NS', 'HDFCLIFE.NS', 'SBILIFE.NS', 'ICICIGI.NS',
       'CHOLAFIN.NS', 'SHRIRAMFIN.NS', 'MUTHOOTFIN.NS', 'RECLTD.NS', 'PFC.NS',
+      'CDSL.NS', 'BSE.NS', 'ANGELONE.NS', 'MANAPPURAM.NS',
     ],
-    cashStocks: ['CDSL.NS', 'BSE.NS', 'ANGELONE.NS', 'MANAPPURAM.NS'],
+    cashStocks: [],
   },
   {
     name: 'Nifty Realty',
     yahooSymbol: '^CNXREALTY',
     fyersSymbol: 'NSE:NIFTYREALTY-INDEX',
-    foStocks: ['DLF.NS', 'GODREJPROP.NS', 'OBEROIRLTY.NS', 'PRESTIGE.NS', 'LODHA.NS'],
-    cashStocks: ['BRIGADE.NS', 'SOBHA.NS', 'PHOENIXLTD.NS', 'SUNTECK.NS'],
+    foStocks: [
+      'DLF.NS', 'GODREJPROP.NS', 'OBEROIRLTY.NS', 'PRESTIGE.NS', 'LODHA.NS',
+      'PHOENIXLTD.NS',
+    ],
+    cashStocks: ['BRIGADE.NS', 'SOBHA.NS', 'SUNTECK.NS'],
   },
   {
     name: 'Nifty Energy',
@@ -103,8 +113,9 @@ export const SECTOR_DEFINITIONS: SectorDefinition[] = [
     foStocks: [
       'RELIANCE.NS', 'NTPC.NS', 'POWERGRID.NS', 'ONGC.NS', 'BPCL.NS',
       'IOC.NS', 'GAIL.NS', 'TATAPOWER.NS', 'ADANIENT.NS', 'ADANIGREEN.NS',
+      'SUZLON.NS', 'JSWENERGY.NS',
     ],
-    cashStocks: ['SUZLON.NS', 'TORNTPOWER.NS', 'CESC.NS', 'JSWENERGY.NS'],
+    cashStocks: ['TORNTPOWER.NS', 'CESC.NS'],
   },
   {
     name: 'Nifty PSU Bank',
@@ -112,9 +123,9 @@ export const SECTOR_DEFINITIONS: SectorDefinition[] = [
     fyersSymbol: 'NSE:NIFTYPSUBANK-INDEX',
     foStocks: [
       'SBIN.NS', 'BANKBARODA.NS', 'PNB.NS', 'CANBK.NS', 'UNIONBANK.NS',
-      'BANKINDIA.NS', 'INDIANB.NS',
+      'BANKINDIA.NS', 'INDIANB.NS', 'MAHABANK.NS',
     ],
-    cashStocks: ['CENTRALBK.NS', 'UCOBANK.NS', 'MAHABANK.NS', 'IOB.NS'],
+    cashStocks: ['CENTRALBK.NS', 'UCOBANK.NS', 'IOB.NS'],
   },
 ];
 
@@ -124,7 +135,7 @@ export const NIFTY_50_BREADTH_SYMBOLS: string[] = [
   'BHARTIARTL.NS', 'ITC.NS', 'SBIN.NS', 'LT.NS', 'HINDUNILVR.NS',
   'AXISBANK.NS', 'KOTAKBANK.NS', 'BAJFINANCE.NS', 'M&M.NS', 'MARUTI.NS',
   'SUNPHARMA.NS', 'TITAN.NS', 'HCLTECH.NS', 'NTPC.NS', 'TATASTEEL.NS',
-  'TATAMOTORS.NS', 'POWERGRID.NS', 'ONGC.NS', 'ULTRACEMCO.NS', 'ASIANPAINT.NS',
+  'TMPV.NS', 'POWERGRID.NS', 'ONGC.NS', 'ULTRACEMCO.NS', 'ASIANPAINT.NS',
   'ADANIENT.NS', 'COALINDIA.NS', 'JSWSTEEL.NS', 'HINDALCO.NS', 'BAJAJFINSV.NS',
   'WIPRO.NS', 'TECHM.NS', 'DRREDDY.NS', 'CIPLA.NS', 'INDUSINDBK.NS',
   'EICHERMOT.NS', 'HEROMOTOCO.NS', 'BAJAJ-AUTO.NS', 'BPCL.NS', 'NESTLEIND.NS',
@@ -137,6 +148,8 @@ export const ALL_ALLOWED_FO_SYMBOLS: Set<string> = new Set(
 export const ALL_ALLOWED_CASH_SYMBOLS: Set<string> = new Set(
   SECTOR_DEFINITIONS.flatMap((s) => s.cashStocks)
 );
+
+export const ALL_ALLOWED_BREADTH_SYMBOLS: Set<string> = new Set(NIFTY_50_BREADTH_SYMBOLS);
 
 export const ALL_ALLOWED_STOCK_SYMBOLS: Set<string> = new Set([
   ...ALL_ALLOWED_FO_SYMBOLS,

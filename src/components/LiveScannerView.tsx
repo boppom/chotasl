@@ -19,7 +19,10 @@ import {
   getEquityCapitalMetrics,
 } from '../lib/optionPricing';
 import {
+  AutoTradeConfig,
+  AutoTradeLogEntry,
   BiasMode,
+  FyersStatusResponse,
   LiveScanResponse,
   StrategyConfig,
   TradeAlert,
@@ -27,6 +30,7 @@ import {
   TradeStatus,
 } from '../types/strategy';
 import { AdvanceDeclinePanel } from './AdvanceDeclinePanel';
+import { AutoTradePanel } from './AutoTradePanel';
 import { StockDetailView } from './StockDetailView';
 
 interface LiveScannerViewProps {
@@ -51,6 +55,20 @@ interface LiveScannerViewProps {
   onSelectDetailTicker: (ticker: string | null) => void;
   isDark: boolean;
   onToggleTheme: () => void;
+  fyersStatus: FyersStatusResponse | null;
+  autoTrader: {
+    config: AutoTradeConfig;
+    updateConfig: (patch: Partial<AutoTradeConfig>) => void;
+    isPlaying: boolean;
+    executing: boolean;
+    liveConfirmed: boolean;
+    setLiveConfirmed: (checked: boolean) => void;
+    statusError: string | null;
+    tradesToday: number;
+    logs: AutoTradeLogEntry[];
+    clearLogs: () => void;
+    togglePlay: () => void;
+  };
 }
 
 type SegmentFilter = 'ALL' | 'FNO' | 'CASH';
@@ -90,6 +108,8 @@ export function LiveScannerView({
   onSelectDetailTicker,
   isDark,
   onToggleTheme,
+  fyersStatus,
+  autoTrader,
 }: LiveScannerViewProps) {
   const [segmentFilter, setSegmentFilter] = useState<SegmentFilter>('ALL');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -661,6 +681,23 @@ export function LiveScannerView({
           </button>
         </div>
       </div>
+
+      {/* F&O-Only Auto-Trade Play / Pause Control Strip */}
+      <AutoTradePanel
+        config={autoTrader.config}
+        onUpdateConfig={autoTrader.updateConfig}
+        isPlaying={autoTrader.isPlaying}
+        executing={autoTrader.executing}
+        liveConfirmed={autoTrader.liveConfirmed}
+        onLiveConfirmedChange={autoTrader.setLiveConfirmed}
+        statusError={autoTrader.statusError}
+        tradesToday={autoTrader.tradesToday}
+        logs={autoTrader.logs}
+        onClearLogs={autoTrader.clearLogs}
+        onTogglePlay={autoTrader.togglePlay}
+        fyersStatus={fyersStatus}
+        isMarketOpen={Boolean(scan?.isMarketOpen)}
+      />
 
       {/* Error Banner */}
       {error && (

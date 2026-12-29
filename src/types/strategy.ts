@@ -309,9 +309,28 @@ export interface BrokerOrderRecord {
   exitLegMode?: 'full_target' | 'split_50_50' | 'sl_only';
   brokerOrderIds?: string[];
   status: 'PAPER_PLACED' | 'FYERS_SUBMITTED' | 'FYERS_FAILED';
+  autoTrade?: boolean;
   brokerOrderId?: string;
   brokerMessage: string;
   fyersPayload: Record<string, unknown>;
+}
+
+export interface AutoTradeConfig {
+  mode: 'paper' | 'live';
+  lots: number;
+  exitLegMode: 'split_50_50' | 'sl_only' | 'full_target';
+  orderType: 'MARKET' | 'LIMIT';
+  maxTradesPerDay: number;
+}
+
+export interface AutoTradeLogEntry {
+  id: string;
+  timeIst: string;
+  ticker: string;
+  contractLabel: string;
+  mode: 'paper' | 'live';
+  status: 'PLACED' | 'SKIPPED' | 'ERROR' | 'PAUSED';
+  message: string;
 }
 
 export type BacktestTimeframe = '1y_60m' | '60d_5m';

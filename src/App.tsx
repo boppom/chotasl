@@ -18,6 +18,7 @@ import { ReplayDeskView } from './components/ReplayDeskView';
 import { StrategyLogicView } from './components/StrategyLogicView';
 import { TopBar } from './components/TopBar';
 import { TradeTicketSheet } from './components/TradeTicketSheet';
+import { useAutoTrader } from './hooks/useAutoTrader';
 import { useFyersOAuth } from './hooks/useFyersOAuth';
 import { playAlertChime, showBrowserNotification } from './lib/alertSound';
 import { toFyersSymbol } from './lib/nseUniverse';
@@ -233,9 +234,30 @@ export default function App() {
     }
   }, [config.dataProvider, runLiveScan]);
 
-  const handleFyersDisconnected = useCallback(() => {
-    setConfig((prev) => ({ ...prev, dataProvider: 'yfinance' }));
+  const handleAutoOrderSubmitted = useCallback((order: BrokerOrderRecord) => {
+    setOrders((prev) => [order, ...prev]);
   }, []);
+
+  const handleEnsureAutoPoll = useCallback(() => {
+    setAutoPoll(true);
+  }, []);
+
+  const handleAutoNotify = useCallback((title: string, message: string) => {
+    showBrowserNotification(title, message);
+  }, []);
+
+  const autoTrader = useAutoTrader({
+    liveScan,
+    fyersStatus,
+    onOrderSubmitted: handleAutoOrderSubmitted,
+    onEnsureAutoPoll: handleEnsureAutoPoll,
+    onNotify: handleAutoNotify,
+  });
+
+  const handleFyersDisconnected = useCallback(() => {
+    autoTrader.pause('Fyers disconnected — F&O auto-trade paused.');
+    setConfig((prev) => ({ ...prev, dataProvider: 'yfinance' }));
+  }, [autoTrader.pause]);
 
   const fyersOAuth = useFyersOAuth({
     onRefreshStatus: fetchFyersStatus,
@@ -463,6 +485,8 @@ export default function App() {
             onSelectDetailTicker={setSelectedDetailTicker}
             isDark={isDark}
             onToggleTheme={() => setIsDark((d) => !d)}
+            fyersStatus={fyersStatus}
+            autoTrader={autoTrader}
           />
         )}
 

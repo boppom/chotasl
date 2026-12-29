@@ -20,6 +20,7 @@ import {
   unsealFyersTokenCookie,
 } from './oauthHelpers.js';
 import {
+  ALL_ALLOWED_BREADTH_SYMBOLS,
   ALL_ALLOWED_INDEX_SYMBOLS,
   ALL_ALLOWED_STOCK_SYMBOLS,
   NIFTY_50_BREADTH_SYMBOLS,
@@ -34,13 +35,19 @@ import {
   runHistoricalBacktest,
 } from '../src/lib/backtestEngine.js';
 import {
+  cleanTickerName,
   countTradingDaysToExpiry,
   EXPIRY_ROLLOVER_TRADING_DAYS,
   formatFyersOptionSymbol,
   formatOptionCopyText,
   getIstTodayUtcMs,
 } from '../src/lib/atmStrike.js';
-import { estimateBlackScholesOption, getNextMonthlyExpiry } from '../src/lib/optionPricing.js';
+import {
+  getLiveUnderlyingExpiryMeta,
+  lookupLiveOptionContract,
+  resolveStrikeChoicesFromMeta,
+} from './fyersMaster.js';
+import { estimateBlackScholesOption, getEstimatedLotSize, getNextMonthlyExpiry } from '../src/lib/optionPricing.js';
 import { evaluateStockReplay } from '../src/lib/replayEngine.js';
 import {
   type AlertKind,
@@ -90,6 +97,7 @@ const scanCache = new Map<string, CacheEntry<LiveScanResponse>>();
 const orderLedger: BrokerOrderRecord[] = [];
 const sentTelegramAlerts = new Set<string>();
 const recentOrderFingerprints = new Map<string, number>();
+const executedAutoSignalKeys = new Set<string>();
 
 const SERIES_CACHE_MS = 45_000;
 const SCAN_CACHE_MS = 20_000;
@@ -232,7 +240,11 @@ function sanitizeConfigFromQuery(query: Request['query']): StrategyConfig & {
 }
 
 function isAllowedYahooSymbol(symbol: string): boolean {
-  return ALL_ALLOWED_STOCK_SYMBOLS.has(symbol) || ALL_ALLOWED_INDEX_SYMBOLS.has(symbol);
+  return (
+    ALL_ALLOWED_STOCK_SYMBOLS.has(symbol) ||
+    ALL_ALLOWED_INDEX_SYMBOLS.has(symbol) ||
+    ALL_ALLOWED_BREADTH_SYMBOLS.has(symbol)
+  );
 }
 
 async function mapWithConcurrency<T, R>(
@@ -1157,14 +1169,44 @@ export function createApiApp() {
       res.status(400).json({ ok: false, error: 'Ticker is not in the permitted NSE stock universe.' });
       return;
     }
+    if (getStockSegment(ticker) !== 'FNO') {
+      res.status(400).json({ ok: false, error: 'Options are only available for NSE F&O stocks.' });
+      return;
+    }
     if (!Number.isFinite(spot) || spot <= 0 || !Number.isFinite(strike) || strike <= 0) {
       res.status(400).json({ ok: false, error: 'Spot and strike must be positive numbers.' });
       return;
     }
 
+    const cleanUnderlying = cleanTickerName(ticker);
     const targetExpiry = getNextMonthlyExpiry();
     const targetYearMonth = targetExpiry.dateStr.slice(0, 7); // YYYY-MM
     const todayIstUtc = getIstTodayUtcMs();
+
+    const masterLookup = await getLiveUnderlyingExpiryMeta(cleanUnderlying, targetYearMonth);
+    if (masterLookup.masterLoaded && !masterLookup.isActiveFnoUnderlying) {
+      res.status(400).json({
+        ok: false,
+        error: `${cleanUnderlying} is not currently active in NSE F&O on Fyers.`,
+      });
+      return;
+    }
+    const masterMeta = masterLookup.meta;
+    const masterContract = lookupLiveOptionContract(masterMeta, strike, optType);
+    const masterChoices = masterMeta ? resolveStrikeChoicesFromMeta(masterMeta, spot) : null;
+    const liveLotSize = masterMeta?.lotSize ?? getEstimatedLotSize(ticker, spot);
+    const liveTickSize = masterMeta?.tickSize ?? 0.05;
+    const liveLotSource: 'fyers_master' | 'static_fallback' = masterMeta
+      ? 'fyers_master'
+      : 'static_fallback';
+    const masterExtraFields = {
+      lotSize: liveLotSize,
+      tickSize: liveTickSize,
+      lotSource: liveLotSource,
+      strikeStep: masterMeta?.strikeStep || undefined,
+      strikes: masterChoices?.strikes.length ? masterChoices.strikes : undefined,
+      atmStrike: masterChoices?.atm || undefined,
+    };
 
     const parseFyersExpiryDate = (
       rawDate?: string
@@ -1261,13 +1303,17 @@ export function createApiApp() {
             ticker,
             strike,
             optionType: optType,
-            fyersSymbol: matchedSymbol || formatFyersOptionSymbol(ticker, strike, optType),
+            fyersSymbol:
+              matchedSymbol ||
+              masterContract?.symbol ||
+              formatFyersOptionSymbol(ticker, strike, optType),
             premium: round2(Number(hit.ltp)),
             delta: est.delta,
             dteDays: est.dteDays,
-            expiryDate: matchedExpiry?.date ?? est.expiryDate,
+            expiryDate: matchedExpiry?.date ?? masterMeta?.expiryDate ?? est.expiryDate,
             ivPct: est.ivPct,
             source: 'fyers_live',
+            ...masterExtraFields,
           });
           return;
         }
@@ -1282,8 +1328,10 @@ export function createApiApp() {
       ticker,
       strike,
       optionType: optType,
-      fyersSymbol: formatFyersOptionSymbol(ticker, strike, optType),
+      fyersSymbol: masterContract?.symbol || formatFyersOptionSymbol(ticker, strike, optType),
       ...est,
+      expiryDate: masterMeta?.expiryDate ?? est.expiryDate,
+      ...masterExtraFields,
     });
   });
 
@@ -1306,6 +1354,9 @@ export function createApiApp() {
     const side = String(body.side ?? '').trim().toUpperCase();
     const orderType = String(body.orderType ?? 'STOP_LIMIT').trim().toUpperCase();
     const requestedMode = String(body.mode ?? 'paper').trim().toLowerCase() === 'live' ? 'live' : 'paper';
+    const isAutoTrade = body.autoTrade === true;
+    const autoSignalKey =
+      typeof body.signalKey === 'string' ? body.signalKey.trim().slice(0, 160) : '';
     const exitLegRaw = String(body.exitLegMode ?? 'split_50_50').trim().toLowerCase();
     const exitLegMode: 'full_target' | 'split_50_50' | 'sl_only' =
       exitLegRaw === 'full_target' || exitLegRaw === 'sl_only' ? exitLegRaw : 'split_50_50';
@@ -1317,6 +1368,29 @@ export function createApiApp() {
     if (!ALL_ALLOWED_STOCK_SYMBOLS.has(ticker)) {
       res.status(400).json({ ok: false, error: 'Ticker is not in the permitted NSE stock universe.' });
       return;
+    }
+    if (isAutoTrade) {
+      if (!isOption || getStockSegment(ticker) !== 'FNO') {
+        res.status(400).json({
+          ok: false,
+          error: 'Auto-trade is restricted to NSE F&O option contracts only (Cash/Intraday stocks are excluded).',
+        });
+        return;
+      }
+      if (requestedMode === 'live' && !getIstNowParts().isMarketOpen) {
+        res.status(400).json({
+          ok: false,
+          error: 'Live auto-trade blocked: NSE market is closed (09:15–15:30 IST).',
+        });
+        return;
+      }
+      if (autoSignalKey && executedAutoSignalKeys.has(autoSignalKey)) {
+        res.status(409).json({
+          ok: false,
+          error: 'Auto-trade skipped: this F&O signal was already processed.',
+        });
+        return;
+      }
     }
     if (isOption) {
       if (getStockSegment(ticker) !== 'FNO') {
@@ -1340,8 +1414,9 @@ export function createApiApp() {
       res.status(400).json({ ok: false, error: 'Invalid order type.' });
       return;
     }
-    if (!Number.isInteger(qty) || qty < 1 || qty > 50_000) {
-      res.status(400).json({ ok: false, error: 'Quantity must be a positive integer.' });
+    const maxAllowedQty = isOption ? 250_000 : 50_000;
+    if (!Number.isInteger(qty) || qty < 1 || qty > maxAllowedQty) {
+      res.status(400).json({ ok: false, error: 'Quantity must be a positive integer within allowed limits.' });
       return;
     }
     if (!Number.isFinite(entryPrice) || entryPrice <= 0) {
@@ -1349,13 +1424,51 @@ export function createApiApp() {
       return;
     }
 
-    const effectiveLotSize =
-      isOption && Number.isInteger(lotSizeRaw) && lotSizeRaw > 0 ? lotSizeRaw : undefined;
+    const resolvedExpiry = isOption ? getNextMonthlyExpiry() : null;
+    const requestedYmMatch = expiryDateRaw.match(/^(\d{4}-\d{2})-\d{2}$/);
+    const targetOrderYm = requestedYmMatch?.[1] || resolvedExpiry?.dateStr.slice(0, 7) || '';
+    const orderMasterLookup = isOption
+      ? await getLiveUnderlyingExpiryMeta(cleanTickerName(ticker), targetOrderYm)
+      : null;
+
+    if (isOption && orderMasterLookup?.masterLoaded && !orderMasterLookup.isActiveFnoUnderlying) {
+      res.status(400).json({
+        ok: false,
+        error: `${cleanTickerName(ticker)} is not currently active in NSE F&O on Fyers.`,
+      });
+      return;
+    }
+
+    const orderMasterMeta = orderMasterLookup?.meta ?? null;
+    const orderMasterContract = isOption
+      ? lookupLiveOptionContract(orderMasterMeta, strike, optionType!)
+      : null;
+
+    if (isOption && orderMasterMeta && !orderMasterContract) {
+      res.status(400).json({
+        ok: false,
+        error: `Strike ${strike} ${optionType} for ${cleanTickerName(ticker)} (${orderMasterMeta.expiryDate}) was not found in Fyers NSE_FO master. Refresh LTP and reselect a valid strike.`,
+      });
+      return;
+    }
+
+    if (isOption && orderMasterMeta && qty % orderMasterMeta.lotSize !== 0) {
+      res.status(400).json({
+        ok: false,
+        error: `Invalid lot quantity for ${cleanTickerName(ticker)} (${orderMasterMeta.expiryDate}). Live Fyers lot size is ${orderMasterMeta.lotSize} qty (got ${qty}).`,
+      });
+      return;
+    }
+
+    const effectiveLotSize = isOption
+      ? orderMasterMeta?.lotSize ??
+        (Number.isInteger(lotSizeRaw) && lotSizeRaw > 0 ? lotSizeRaw : undefined)
+      : undefined;
     const effectiveLots =
-      isOption && Number.isInteger(lotsRaw) && lotsRaw > 0
-        ? lotsRaw
-        : effectiveLotSize
+      isOption && effectiveLotSize
         ? Math.max(1, Math.round(qty / effectiveLotSize))
+        : isOption && Number.isInteger(lotsRaw) && lotsRaw > 0
+        ? lotsRaw
         : undefined;
     const canSplitHalf = isOption
       ? effectiveLots !== undefined && effectiveLotSize !== undefined
@@ -1474,14 +1587,16 @@ export function createApiApp() {
       }
     }
 
-    const resolvedExpiry = isOption ? getNextMonthlyExpiry() : null;
     const fyersOptionPattern = /^NSE:[A-Z0-9&-]+\d{2}[A-Z]{3}\d+(?:\.\d+)?(CE|PE)$/;
     const fyersSymbol = isOption
-      ? requestedOptionSymbol && fyersOptionPattern.test(requestedOptionSymbol)
-        ? requestedOptionSymbol
-        : formatFyersOptionSymbol(ticker, strike, optionType!)
+      ? orderMasterContract?.symbol ||
+        (requestedOptionSymbol && fyersOptionPattern.test(requestedOptionSymbol)
+          ? requestedOptionSymbol
+          : formatFyersOptionSymbol(ticker, strike, optionType!))
       : toFyersSymbol(ticker);
-    const expiryDate = isOption ? expiryDateRaw || resolvedExpiry?.dateStr : undefined;
+    const expiryDate = isOption
+      ? orderMasterMeta?.expiryDate || expiryDateRaw || resolvedExpiry?.dateStr
+      : undefined;
     const contractLabel = isOption
       ? contractLabelRaw || formatOptionCopyText(ticker, strike, optionType!)
       : undefined;
@@ -1592,6 +1707,7 @@ export function createApiApp() {
         id: `ORD-${Date.now().toString(36).toUpperCase()}`,
         createdAtIst: `${ist.dateStr} ${ist.timeHms} IST`,
         mode: 'paper',
+        autoTrade: isAutoTrade || undefined,
         ...commonOptionFields,
         ticker,
         fyersSymbol,
@@ -1606,9 +1722,16 @@ export function createApiApp() {
         exitLegMode,
         status: 'PAPER_PLACED',
         brokerOrderId: `SIM-${Math.floor(100000 + Math.random() * 899999)}`,
-        brokerMessage: modeNote,
+        brokerMessage: isAutoTrade ? `AUTO · ${modeNote}` : modeNote,
         fyersPayload,
       };
+      if (isAutoTrade && autoSignalKey) {
+        executedAutoSignalKeys.add(autoSignalKey);
+        if (executedAutoSignalKeys.size > 500) {
+          const oldest = executedAutoSignalKeys.values().next().value;
+          if (oldest) executedAutoSignalKeys.delete(oldest);
+        }
+      }
       orderLedger.unshift(record);
       if (orderLedger.length > 100) orderLedger.length = 100;
       res.json({ ok: true, order: record });
@@ -1645,15 +1768,25 @@ export function createApiApp() {
       }
 
       const succeeded = allOk && submittedIds.length === legs.length;
-      const brokerMessage =
+      const baseBrokerMessage =
         submittedIds.length > 0 && !succeeded
           ? `PARTIAL SUBMIT — check Fyers terminal immediately! ${legNotes.join(' | ')}`
           : legNotes.join(' | ');
+      const brokerMessage = isAutoTrade ? `AUTO · ${baseBrokerMessage}` : baseBrokerMessage;
+
+      if (isAutoTrade && autoSignalKey && (succeeded || submittedIds.length > 0)) {
+        executedAutoSignalKeys.add(autoSignalKey);
+        if (executedAutoSignalKeys.size > 500) {
+          const oldest = executedAutoSignalKeys.values().next().value;
+          if (oldest) executedAutoSignalKeys.delete(oldest);
+        }
+      }
 
       const record: BrokerOrderRecord = {
         id: `ORD-${Date.now().toString(36).toUpperCase()}`,
         createdAtIst: `${ist.dateStr} ${ist.timeHms} IST`,
         mode: 'live',
+        autoTrade: isAutoTrade || undefined,
         ...commonOptionFields,
         ticker,
         fyersSymbol,

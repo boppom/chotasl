@@ -35,6 +35,11 @@ interface OptionQuoteState {
   expiryDate: string;
   fyersSymbol: string;
   source: 'fyers_live' | 'bs_estimate';
+  lotSize?: number;
+  tickSize?: number;
+  lotSource?: 'fyers_master' | 'static_fallback';
+  strikes?: number[];
+  atmStrike?: number;
 }
 
 function roundTick(n: number): number {
@@ -199,6 +204,11 @@ export function TradeTicketSheet({
           fyersSymbol:
             j.fyersSymbol || formatFyersOptionSymbol(alert.ticker, selectedStrike, optionType),
           source: j.source === 'fyers_live' ? 'fyers_live' : 'bs_estimate',
+          lotSize: typeof j.lotSize === 'number' && j.lotSize > 0 ? j.lotSize : undefined,
+          tickSize: typeof j.tickSize === 'number' && j.tickSize > 0 ? j.tickSize : undefined,
+          lotSource: j.lotSource === 'fyers_master' ? 'fyers_master' : 'static_fallback',
+          strikes: Array.isArray(j.strikes) && j.strikes.length > 0 ? j.strikes : undefined,
+          atmStrike: typeof j.atmStrike === 'number' && j.atmStrike > 0 ? j.atmStrike : undefined,
         });
       })
       .catch(() => {
@@ -235,7 +245,14 @@ export function TradeTicketSheet({
   const parsedLots = Number.parseInt(lots, 10);
   const parsedEqQty = Number.parseInt(eqQty, 10);
   const safeLots = Number.isFinite(parsedLots) && parsedLots >= 1 ? parsedLots : 1;
-  const safeLotSize = getEstimatedLotSize(alert.ticker, baseSpot);
+  const safeLotSize =
+    optQuote?.lotSize && optQuote.lotSize > 0
+      ? optQuote.lotSize
+      : getEstimatedLotSize(alert.ticker, baseSpot);
+  const availableStrikes =
+    optQuote?.strikes && optQuote.strikes.length > 0 ? optQuote.strikes : strikeChoices.strikes;
+  const effectiveAtm =
+    optQuote?.atmStrike && optQuote.atmStrike > 0 ? optQuote.atmStrike : strikeChoices.atm;
   const effectiveQty = isOption
     ? safeLots * safeLotSize
     : Number.isFinite(parsedEqQty) && parsedEqQty >= 1
@@ -607,20 +624,20 @@ export function TradeTicketSheet({
                 <select
                   aria-label="Option strike price"
                   value={selectedStrike}
-                  disabled={strikeChoices.strikes.length === 0}
+                  disabled={availableStrikes.length === 0}
                   onChange={(e) => {
                     setSelectedStrike(Number(e.target.value));
                     setConfirmLive(false);
                   }}
                   className="min-h-[38px] px-2.5 text-xs font-mono tabular-nums rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white"
                 >
-                  {strikeChoices.strikes.length === 0 ? (
+                  {availableStrikes.length === 0 ? (
                     <option value={0}>—</option>
                   ) : (
-                    strikeChoices.strikes.map((st) => (
+                    availableStrikes.map((st) => (
                       <option key={st} value={st}>
                         {formatStrikeLabel(st)}
-                        {st === strikeChoices.atm ? ' (ATM)' : ''}
+                        {st === effectiveAtm ? ' (ATM)' : ''}
                       </option>
                     ))
                   )}

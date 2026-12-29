@@ -101,6 +101,11 @@ export function OrdersLedgerView({
                     >
                       {ord.mode === 'live' ? 'LIVE' : 'PAPER'}
                     </span>
+                    {ord.autoTrade && (
+                      <span className="font-bold text-indigo-700 dark:text-indigo-400">
+                        AUTO
+                      </span>
+                    )}
                     {isOpt && (
                       <span className="font-bold text-blue-700 dark:text-sky-400">
                         OPT

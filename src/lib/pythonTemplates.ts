@@ -625,45 +625,52 @@ SECTOR_INDICES: Dict[str, str] = {
 SECTOR_FO_UNIVERSE: Dict[str, List[str]] = {
     "Nifty IT": [
         "TCS.NS", "INFY.NS", "HCLTECH.NS", "WIPRO.NS", "TECHM.NS",
-        "LTIM.NS", "PERSISTENT.NS", "COFORGE.NS", "MPHASIS.NS", "LTTS.NS",
+        "LTM.NS", "PERSISTENT.NS", "COFORGE.NS", "MPHASIS.NS",
+        "TATAELXSI.NS", "KPITTECH.NS",
     ],
     "Nifty Pharma": [
         "SUNPHARMA.NS", "CIPLA.NS", "DRREDDY.NS", "DIVISLAB.NS", "LUPIN.NS",
         "AUROPHARMA.NS", "BIOCON.NS", "TORNTPHARM.NS", "ALKEM.NS", "GLENMARK.NS",
+        "LAURUSLABS.NS",
     ],
-    "Nifty Media": [
-        "ZEEL.NS", "SUNTV.NS", "PVRINOX.NS", "NAZARA.NS",
-    ],
+    "Nifty Media": [],
     "Nifty Auto": [
-        "TATAMOTORS.NS", "MARUTI.NS", "M&M.NS", "BAJAJ-AUTO.NS", "EICHERMOT.NS",
+        "TMPV.NS", "MARUTI.NS", "M&M.NS", "BAJAJ-AUTO.NS", "EICHERMOT.NS",
         "HEROMOTOCO.NS", "TVSMOTOR.NS", "ASHOKLEY.NS", "BHARATFORG.NS", "MOTHERSON.NS",
+        "SONACOMS.NS", "TIINDIA.NS",
     ],
     "Nifty Bank": [
         "HDFCBANK.NS", "ICICIBANK.NS", "SBIN.NS", "AXISBANK.NS", "KOTAKBANK.NS",
         "INDUSINDBK.NS", "BANKBARODA.NS", "PNB.NS", "FEDERALBNK.NS", "IDFCFIRSTB.NS",
+        "RBLBANK.NS", "CUB.NS", "KARURVYSYA.NS",
     ],
     "Nifty Metal": [
         "TATASTEEL.NS", "HINDALCO.NS", "JSWSTEEL.NS", "VEDL.NS", "COALINDIA.NS",
         "JINDALSTEL.NS", "NMDC.NS", "SAIL.NS", "NATIONALUM.NS", "HINDZINC.NS",
+        "APLAPOLLO.NS",
     ],
     "Nifty FMCG": [
         "ITC.NS", "HINDUNILVR.NS", "NESTLEIND.NS", "BRITANNIA.NS", "DABUR.NS",
         "GODREJCP.NS", "MARICO.NS", "COLPAL.NS", "TATACONSUM.NS", "UNITDSPR.NS",
+        "VBL.NS", "RADICO.NS",
     ],
     "Nifty Fin Service": [
         "BAJFINANCE.NS", "BAJAJFINSV.NS", "HDFCLIFE.NS", "SBILIFE.NS", "ICICIGI.NS",
         "CHOLAFIN.NS", "SHRIRAMFIN.NS", "MUTHOOTFIN.NS", "RECLTD.NS", "PFC.NS",
+        "CDSL.NS", "BSE.NS", "ANGELONE.NS", "MANAPPURAM.NS",
     ],
     "Nifty Realty": [
         "DLF.NS", "GODREJPROP.NS", "OBEROIRLTY.NS", "PRESTIGE.NS", "LODHA.NS",
+        "PHOENIXLTD.NS",
     ],
     "Nifty Energy": [
         "RELIANCE.NS", "NTPC.NS", "POWERGRID.NS", "ONGC.NS", "BPCL.NS",
         "IOC.NS", "GAIL.NS", "TATAPOWER.NS", "ADANIENT.NS", "ADANIGREEN.NS",
+        "SUZLON.NS", "JSWENERGY.NS",
     ],
     "Nifty PSU Bank": [
         "SBIN.NS", "BANKBARODA.NS", "PNB.NS", "CANBK.NS", "UNIONBANK.NS",
-        "BANKINDIA.NS", "INDIANB.NS",
+        "BANKINDIA.NS", "INDIANB.NS", "MAHABANK.NS",
     ],
 }
 
@@ -677,7 +684,7 @@ NIFTY_50_SYMBOLS: List[str] = [
     "INDUSINDBK.NS", "INFY.NS", "JSWSTEEL.NS", "KOTAKBANK.NS", "LT.NS",
     "M&M.NS", "MARUTI.NS", "NTPC.NS", "NESTLEIND.NS", "ONGC.NS",
     "POWERGRID.NS", "RELIANCE.NS", "SBILIFE.NS", "SBIN.NS", "SHRIRAMFIN.NS",
-    "SUNPHARMA.NS", "TCS.NS", "TATACONSUM.NS", "TATAMOTORS.NS", "TATASTEEL.NS",
+    "SUNPHARMA.NS", "TCS.NS", "TATACONSUM.NS", "TMPV.NS", "TATASTEEL.NS",
     "TECHM.NS", "TITAN.NS", "TRENT.NS", "ULTRACEMCO.NS", "WIPRO.NS",
 ]
 
