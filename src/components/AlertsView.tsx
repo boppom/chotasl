@@ -1,6 +1,6 @@
 import { useMemo, useState } from 'react';
 import { Bell, ChevronRight, Send, Volume2, VolumeX } from 'lucide-react';
-import { playAlertChime, requestBrowserNotificationPermission } from '../lib/alertSound';
+import { playAlertChime, requestBrowserNotificationPermission, speakAlert } from '../lib/alertSound';
 import { cleanTickerName } from '../lib/atmStrike';
 import { estimateOptionSignalBreakdown, formatInr, formatPct } from '../lib/optionPricing';
 import { formatVolCompact } from '../lib/replayEngine';
@@ -93,15 +93,18 @@ export function AlertsView({
             ) : (
               <VolumeX className="w-4 h-4" aria-hidden="true" />
             )}
-            {soundEnabled ? 'Sound On' : 'Sound Off'}
+            {soundEnabled ? 'F&O Voice On' : 'Voice Off'}
           </button>
 
           <button
             type="button"
-            onClick={() => playAlertChime('entry')}
+            onClick={() => {
+              playAlertChime('entry');
+              speakAlert('Live F and O entry. Buy INFY 1560 Call.', { cancelPending: true });
+            }}
             className="min-h-[40px] px-3 text-xs font-medium text-slate-700 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
           >
-            Test Chime
+            Test Voice
           </button>
 
           <button

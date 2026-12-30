@@ -20,8 +20,9 @@ import { TopBar } from './components/TopBar';
 import { TradeTicketSheet } from './components/TradeTicketSheet';
 import { useAutoTrader } from './hooks/useAutoTrader';
 import { useFyersOAuth } from './hooks/useFyersOAuth';
-import { playAlertChime, showBrowserNotification } from './lib/alertSound';
-import { toFyersSymbol } from './lib/nseUniverse';
+import { playAlertChime, showBrowserNotification, speakAlert } from './lib/alertSound';
+import { cleanTickerName, computeAtmStrike, formatStrikeLabel } from './lib/atmStrike';
+import { getStockSegment, toFyersSymbol } from './lib/nseUniverse';
 import {
   REPLAY_SCENARIOS,
   SESSION_TIMES,
@@ -187,16 +188,37 @@ export default function App() {
           const fresh = incoming.filter((a) => !seenAlertIdsRef.current.has(a.id));
           if (fresh.length > 0) {
             fresh.forEach((a) => seenAlertIdsRef.current.add(a.id));
-            const top = fresh[0];
+            const freshFnoEntries = fresh.filter(
+              (a) =>
+                a.kind === 'ENTRY_TRIGGERED' &&
+                a.segment === 'FNO' &&
+                getStockSegment(a.ticker) === 'FNO'
+            );
+            const top = freshFnoEntries[0] ?? fresh[0];
             setToastAlert(top);
             setUnreadCount((c) => c + fresh.length);
-            if (soundEnabled) {
-              if (top.kind === 'ENTRY_TRIGGERED') playAlertChime('entry');
-              else if (top.kind === 'TARGET_1_2_BOOKED') playAlertChime('book');
-              else if (top.kind === 'SL_HIT' || top.kind === 'LOCKED_MAX_SL') playAlertChime('sl');
-              else playAlertChime('signal');
+            if (freshFnoEntries.length > 0) {
+              if (soundEnabled) {
+                playAlertChime('entry');
+                const toSpeak = freshFnoEntries.slice(0, 2).map((entry) => {
+                  const tickerSpoken = cleanTickerName(entry.ticker).replace(/-/g, ' ');
+                  const optWord = entry.side === 'SELL' ? 'Put' : 'Call';
+                  const triggerPrice = entry.triggerPrice ?? 0;
+                  const strike =
+                    triggerPrice > 0 ? computeAtmStrike(entry.ticker, triggerPrice) : 0;
+                  return strike > 0
+                    ? `Live F and O entry. Buy ${tickerSpoken} ${formatStrikeLabel(strike)} ${optWord}.`
+                    : `Live F and O entry. Buy ${tickerSpoken} ${optWord}.`;
+                });
+                if (freshFnoEntries.length > 2) {
+                  const extra = freshFnoEntries.length - 2;
+                  toSpeak.push(`Plus ${extra} more F and O ${extra === 1 ? 'entry' : 'entries'}.`);
+                }
+                speakAlert(toSpeak.join(' '), { cancelPending: true });
+              }
+              const fnoTop = freshFnoEntries[0];
+              showBrowserNotification(fnoTop.title, fnoTop.message);
             }
-            showBrowserNotification(top.title, top.message);
           }
         }
       } catch {

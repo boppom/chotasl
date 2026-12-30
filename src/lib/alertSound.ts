@@ -53,6 +53,41 @@ export function playAlertChime(type: AlertChimeType): void {
   }
 }
 
+export function speakAlert(text: string, options?: { cancelPending?: boolean }): void {
+  if (
+    typeof window === 'undefined' ||
+    typeof window.speechSynthesis === 'undefined' ||
+    typeof SpeechSynthesisUtterance === 'undefined'
+  ) {
+    return;
+  }
+  const cleaned = text.trim();
+  if (!cleaned) return;
+  try {
+    const synth = window.speechSynthesis;
+    if (options?.cancelPending !== false) {
+      synth.cancel();
+    }
+    const utterance = new SpeechSynthesisUtterance(cleaned);
+    utterance.lang = 'en-IN';
+    utterance.rate = 1.0;
+    utterance.pitch = 1.0;
+    utterance.volume = 1.0;
+    const voices = synth.getVoices();
+    const preferred =
+      voices.find((v) => v.lang.toLowerCase() === 'en-in') ||
+      voices.find((v) => v.lang.toLowerCase().startsWith('en-')) ||
+      null;
+    if (preferred) {
+      utterance.voice = preferred;
+    }
+    synth.resume();
+    synth.speak(utterance);
+  } catch {
+    // Restricted iframe or browser speech engine error; ignore silently
+  }
+}
+
 export async function requestBrowserNotificationPermission(): Promise<'granted' | 'denied' | 'unsupported'> {
   if (typeof window === 'undefined' || typeof Notification === 'undefined') {
     return 'unsupported';

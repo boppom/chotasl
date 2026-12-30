@@ -647,7 +647,8 @@ export function LiveScannerView({
           <button
             type="button"
             onClick={onToggleSound}
-            aria-label={soundEnabled ? 'Mute alert sounds' : 'Enable alert sounds'}
+            aria-label={soundEnabled ? 'Mute F&O entry voice alerts' : 'Enable F&O entry voice alerts'}
+            title={soundEnabled ? 'F&O live entry voice alerts on' : 'F&O live entry voice alerts muted'}
             className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300"
           >
             {soundEnabled ? (
