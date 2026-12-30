@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   Bell,
@@ -24,6 +24,8 @@ import {
   BiasMode,
   FyersStatusResponse,
   LiveScanResponse,
+  MarketBias,
+  SavedSessionSnapshot,
   StrategyConfig,
   TradeAlert,
   TradeSnapshot,
@@ -55,6 +57,10 @@ interface LiveScannerViewProps {
   onOpenReplay: () => void;
   selectedDetailTicker: string | null;
   onSelectDetailTicker: (ticker: string | null) => void;
+  onBackFromDetail: () => void;
+  savedSessionSnapshots: SavedSessionSnapshot[];
+  sessionAlertsCount: number;
+  sessionEntriesCount: number;
   isDark: boolean;
   onToggleTheme: () => void;
   fyersStatus: FyersStatusResponse | null;
@@ -110,6 +116,10 @@ export function LiveScannerView({
   onOpenReplay,
   selectedDetailTicker,
   onSelectDetailTicker,
+  onBackFromDetail,
+  savedSessionSnapshots,
+  sessionAlertsCount,
+  sessionEntriesCount,
   isDark,
   onToggleTheme,
   fyersStatus,
@@ -154,20 +164,72 @@ export function LiveScannerView({
     [visibleFno, visibleCash]
   );
 
-  const selectedSnapshot = useMemo(() => {
+  const lastSelectedDetailRef = useRef<{
+    ticker: string;
+    snapshot: TradeSnapshot;
+    bias: MarketBias;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!selectedDetailTicker) {
+      lastSelectedDetailRef.current = null;
+    }
+  }, [selectedDetailTicker]);
+
+  // Saved morning/earlier trades not currently shown in the active Top-2 / active-side list
+  const earlierTrades = useMemo(() => {
+    if (!scan) return [];
+    const activeKeys = new Set(scan.snapshots.map((s) => `${s.ticker}:${scan.bias}`));
+    return savedSessionSnapshots
+      .filter((item) => !activeKeys.has(`${item.snapshot.ticker}:${item.bias}`))
+      .sort((a, b) => b.lastSeenIst.localeCompare(a.lastSeenIst));
+  }, [scan, savedSessionSnapshots]);
+
+  const selectedDetailResolved = useMemo((): {
+    snapshot: TradeSnapshot;
+    bias: MarketBias;
+  } | null => {
     if (!scan || !selectedDetailTicker) return null;
-    return scan.snapshots.find((s) => s.ticker === selectedDetailTicker) ?? null;
-  }, [scan, selectedDetailTicker]);
+    const liveHit = scan.snapshots.find((s) => s.ticker === selectedDetailTicker);
+    if (liveHit) {
+      return { snapshot: liveHit, bias: scan.bias };
+    }
+    const savedHit = savedSessionSnapshots.find(
+      (item) => item.snapshot.ticker === selectedDetailTicker
+    );
+    if (savedHit) {
+      return { snapshot: savedHit.snapshot, bias: savedHit.bias };
+    }
+    // Keep the currently viewed stock mounted if a 30s refresh temporarily rotates it out of Top 2
+    if (lastSelectedDetailRef.current?.ticker === selectedDetailTicker) {
+      return {
+        snapshot: lastSelectedDetailRef.current.snapshot,
+        bias: lastSelectedDetailRef.current.bias,
+      };
+    }
+    return null;
+  }, [scan, selectedDetailTicker, savedSessionSnapshots]);
+
+  useEffect(() => {
+    if (selectedDetailResolved) {
+      lastSelectedDetailRef.current = {
+        ticker: selectedDetailResolved.snapshot.ticker,
+        snapshot: selectedDetailResolved.snapshot,
+        bias: selectedDetailResolved.bias,
+      };
+    }
+  }, [selectedDetailResolved]);
 
   // Focused Single-Stock Detail Page
-  if (scan && selectedSnapshot) {
+  if (scan && selectedDetailResolved) {
     return (
       <StockDetailView
-        snapshot={selectedSnapshot}
+        snapshot={selectedDetailResolved.snapshot}
         scan={scan}
+        biasOverride={selectedDetailResolved.bias}
         config={config}
         allSnapshots={combinedVisible.length ? combinedVisible : scan.snapshots}
-        onBack={() => onSelectDetailTicker(null)}
+        onBack={onBackFromDetail}
         onSelectStock={(t) => onSelectDetailTicker(t)}
         onOpenTradeTicket={onOpenTradeTicket}
       />
@@ -827,10 +889,10 @@ export function LiveScannerView({
                 Session Alerts
               </div>
               <div className="text-xl font-bold font-mono tabular-nums text-blue-700 dark:text-sky-400">
-                {scan.alerts.length}
+                {sessionAlertsCount}
               </div>
               <div className="text-[11px] text-slate-500 dark:text-slate-400 inline-flex items-center gap-1">
-                {scan.alerts.filter((a) => a.kind === 'ENTRY_TRIGGERED').length} live entries
+                {sessionEntriesCount} live entries
                 <ArrowRight className="w-3 h-3" aria-hidden="true" />
               </div>
             </button>
@@ -917,6 +979,107 @@ export function LiveScannerView({
                 false
               )}
           </div>
+
+          {/* Preserved Morning / Prior-Side Trades (never disappear on Live A/D flip or sector shift) */}
+          {earlierTrades.length > 0 && (
+            <section className="space-y-2.5 pt-2">
+              <div className="flex flex-wrap items-baseline justify-between gap-2">
+                <div className="flex items-baseline gap-2">
+                  <h2 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white">
+                    Earlier Today (Saved Before Side / Sector Shift)
+                  </h2>
+                  <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                    {earlierTrades.length} trades
+                  </span>
+                </div>
+                <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Morning CE / PE setups preserved for review across Live A/D flips
+                </span>
+              </div>
+
+              <div className="divide-y divide-slate-100 dark:divide-slate-800/80 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 overflow-hidden">
+                {earlierTrades.map((item) => {
+                  const st = item.snapshot;
+                  const isFno = (st.segment ?? 'FNO') === 'FNO';
+                  const sig = st.activeSignal;
+                  const entryVal = st.entryPrice ?? sig?.triggerPrice ?? st.currentPrice;
+                  const slVal = st.currentSL ?? sig?.stopLoss ?? null;
+                  const tgtVal = st.target1to2 ?? sig?.targetPrice ?? null;
+                  const qtyVal = st.qtyInitial || sig?.quantity || 0;
+                  const m =
+                    entryVal && slVal && tgtVal && qtyVal > 0
+                      ? getEquityCapitalMetrics(entryVal, slVal, tgtVal, qtyVal)
+                      : null;
+                  const opt = isFno
+                    ? estimateOptionSignalBreakdown({
+                        ticker: st.ticker,
+                        spotEntry: entryVal,
+                        spotSl: slVal,
+                        spotTarget: tgtVal,
+                        bias: item.bias === 'SHORT' ? 'SHORT' : 'LONG',
+                        lots: 1,
+                        bookedHalf: st.bookedHalf,
+                        isSlHit: st.status === 'SL HIT' || st.status === 'LOCKED (MAX SL)',
+                        isExited:
+                          st.status === 'EXITED (TIME)' || st.status === 'EXITED (EMA10)',
+                        realizedSpotPnl: st.realizedPnl,
+                        equityLossAmt: m?.lossAmt,
+                      })
+                    : null;
+                  const sideLabel = isFno
+                    ? item.bias === 'SHORT'
+                      ? 'BUY PE'
+                      : 'BUY CE'
+                    : item.bias === 'SHORT'
+                    ? 'SHORT'
+                    : 'LONG';
+                  return (
+                    <button
+                      key={item.key}
+                      type="button"
+                      onClick={() => onSelectDetailTicker(st.ticker)}
+                      className="w-full px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-left hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors"
+                    >
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-bold font-mono text-slate-900 dark:text-white">
+                            {opt ? opt.contractLabel : cleanTickerName(st.ticker)}
+                          </span>
+                          <span
+                            className={`text-[10px] font-mono font-bold ${
+                              item.bias === 'SHORT'
+                                ? 'text-red-700 dark:text-red-400'
+                                : 'text-emerald-700 dark:text-emerald-400'
+                            }`}
+                          >
+                            {sideLabel}
+                          </span>
+                          <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                            {item.sectorName}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                          {opt
+                            ? `Cap ${formatInr(opt.capitalRequired)} · Entry ₹${opt.entryPremium.toFixed(1)} · SL -${formatInr(opt.slValue)} · ${
+                                opt.bookedValue !== 0
+                                  ? `Bkd ${opt.bookedValue > 0 ? '+' : ''}${formatInr(opt.bookedValue)}`
+                                  : `T2 +${formatInr(opt.target2Value)}`
+                              }`
+                            : `Entry ₹${entryVal.toFixed(2)} · SL ${slVal ? `₹${slVal.toFixed(2)}` : '—'} · Last ${item.lastSeenIst}`}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <span className={`text-[11px] ${STATUS_COLORS[st.status]}`}>
+                          {st.status}
+                        </span>
+                        <ChevronRight className="w-4 h-4 text-slate-400" aria-hidden="true" />
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          )}
 
           {/* 11 Sectoral Indices Ranking */}
           <section className="space-y-3 pt-4 border-t border-slate-200 dark:border-slate-800">

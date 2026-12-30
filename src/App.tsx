@@ -37,6 +37,7 @@ import {
   FyersStatusResponse,
   LiveScanResponse,
   MarketBias,
+  SavedSessionSnapshot,
   StrategyConfig,
   TradeAlert,
 } from './types/strategy';
@@ -44,6 +45,7 @@ import {
 const STORAGE_CONFIG_KEY = 'nse_screener_config_v1';
 const STORAGE_THEME_KEY = 'nse_screener_theme_v1';
 const STORAGE_SESSION_ALERTS_KEY = 'nse_session_alerts_v1';
+const STORAGE_SESSION_SNAPSHOTS_KEY = 'nse_session_snapshots_v1';
 const STORAGE_POLL_CADENCE_KEY = 'nse_poll_cadence_v1';
 
 type PollCadence = '30s' | '60s' | '5m';
@@ -146,6 +148,27 @@ export default function App() {
     return { sessionDate: '', alerts: [] };
   });
 
+  const [sessionSnapshots, setSessionSnapshots] = useState<{
+    sessionDate: string;
+    items: SavedSessionSnapshot[];
+  }>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_SESSION_SNAPSHOTS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as {
+          sessionDate?: string;
+          items?: SavedSessionSnapshot[];
+        };
+        if (parsed.sessionDate && Array.isArray(parsed.items)) {
+          return { sessionDate: parsed.sessionDate, items: parsed.items };
+        }
+      }
+    } catch {
+      // Ignore storage restrictions
+    }
+    return { sessionDate: '', items: [] };
+  });
+
   const [orders, setOrders] = useState<BrokerOrderRecord[]>([]);
   const [fyersStatus, setFyersStatus] = useState<FyersStatusResponse | null>(null);
   const [ticketAlert, setTicketAlert] = useState<TradeAlert | null>(null);
@@ -155,6 +178,47 @@ export default function App() {
   const seenAlertIdsRef = useRef<Set<string>>(new Set());
   const firstScanDoneRef = useRef<boolean>(false);
   const lastLiveBiasRef = useRef<{ sessionDate: string; bias: MarketBias } | null>(null);
+  const soundEnabledRef = useRef<boolean>(soundEnabled);
+  const pollCadenceRef = useRef<PollCadence>(pollCadence);
+  const selectedDetailTickerRef = useRef<string | null>(selectedDetailTicker);
+  const navDepthRef = useRef<number>(0);
+
+  useEffect(() => {
+    soundEnabledRef.current = soundEnabled;
+  }, [soundEnabled]);
+
+  useEffect(() => {
+    pollCadenceRef.current = pollCadence;
+  }, [pollCadence]);
+
+  useEffect(() => {
+    selectedDetailTickerRef.current = selectedDetailTicker;
+  }, [selectedDetailTicker]);
+
+  // Keep browser/phone Back button stepping to the previous in-app screen instead of exiting
+  useEffect(() => {
+    try {
+      window.history.replaceState(
+        { nseNav: true, tab: activeTab, detailTicker: selectedDetailTicker },
+        ''
+      );
+    } catch {
+      // Ignore restricted history APIs
+    }
+
+    const onPopState = (event: PopStateEvent) => {
+      const state = event.state as { nseNav?: boolean; tab?: AppTab; detailTicker?: string | null } | null;
+      if (state?.nseNav && state.tab) {
+        navDepthRef.current = Math.max(0, navDepthRef.current - 1);
+        setActiveTab(state.tab);
+        setSelectedDetailTicker(state.detailTicker ?? null);
+        if (state.tab === 'alerts') setUnreadCount(0);
+      }
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useEffect(() => {
     // Re-baseline silently when switching bias modes so mode toggles do not trigger a false flip alert
@@ -245,7 +309,42 @@ export default function App() {
         }
 
         setLiveScan(json);
-        setCountdownSec(getNextPollDelaySec(pollCadence, config.pollBufferSec));
+        setCountdownSec(getNextPollDelaySec(pollCadenceRef.current, config.pollBufferSec));
+
+        // Preserve morning/earlier active trades (CE or PE) so they stay visible after Live A/D flips
+        const activeToKeep = (json.snapshots ?? []).filter(
+          (snap) =>
+            (snap.status !== 'WATCHING' && snap.status !== 'EXCLUDED') ||
+            snap.ticker === selectedDetailTickerRef.current
+        );
+        if (activeToKeep.length > 0) {
+          setSessionSnapshots((prev) => {
+            const base = prev.sessionDate === json.sessionDate ? prev.items : [];
+            const byKey = new Map<string, SavedSessionSnapshot>();
+            for (const item of base) byKey.set(item.key, item);
+            for (const snap of activeToKeep) {
+              const key = `${json.sessionDate}:${snap.ticker}:${json.bias}`;
+              byKey.set(key, {
+                key,
+                sessionDate: json.sessionDate,
+                bias: json.bias,
+                sectorName: snap.sectorName ?? json.selectedSector,
+                snapshot: snap,
+                lastSeenIst: json.fetchedAtIst,
+              });
+            }
+            const merged = Array.from(byKey.values()).slice(-80);
+            try {
+              localStorage.setItem(
+                STORAGE_SESSION_SNAPSHOTS_KEY,
+                JSON.stringify({ sessionDate: json.sessionDate, items: merged })
+              );
+            } catch {
+              // Ignore storage restrictions
+            }
+            return { sessionDate: json.sessionDate, items: merged };
+          });
+        }
 
         const incoming = json.alerts ?? [];
         setSessionAlerts((prev) => {
@@ -328,7 +427,7 @@ export default function App() {
           }
         }
 
-        if (soundEnabled && speechParts.length > 0) {
+        if (soundEnabledRef.current && speechParts.length > 0) {
           if (chimeToPlay) playAlertChime(chimeToPlay);
           speakAlert(speechParts.join(' '), { cancelPending: true });
         }
@@ -349,8 +448,6 @@ export default function App() {
       config.pollBufferSec,
       sectorOverride,
       biasMode,
-      soundEnabled,
-      pollCadence,
     ]
   );
 
@@ -519,17 +616,63 @@ export default function App() {
     ? `${liveScan.providerUsed} · ${liveScan.sessionDate}`
     : 'Replay Sample Fixture';
 
+  const pushNavState = useCallback((nextTab: AppTab, nextDetail: string | null) => {
+    try {
+      window.history.pushState(
+        { nseNav: true, tab: nextTab, detailTicker: nextDetail },
+        ''
+      );
+      navDepthRef.current += 1;
+    } catch {
+      // Ignore restricted history APIs
+    }
+  }, []);
+
   const handleSelectTab = (tab: AppTab) => {
+    const nextDetail = tab === 'live' ? null : selectedDetailTicker;
+    if (tab !== activeTab || nextDetail !== selectedDetailTicker) {
+      pushNavState(tab, nextDetail);
+    }
     setActiveTab(tab);
     if (tab === 'alerts') setUnreadCount(0);
     if (tab === 'live') setSelectedDetailTicker(null);
   };
 
+  const handleSelectDetailTicker = (ticker: string | null) => {
+    if (ticker === null) {
+      if (selectedDetailTicker !== null) {
+        if (navDepthRef.current > 0) {
+          window.history.back();
+        } else {
+          setSelectedDetailTicker(null);
+        }
+      }
+      return;
+    }
+    if (ticker !== selectedDetailTicker) {
+      pushNavState(activeTab, ticker);
+    }
+    setSelectedDetailTicker(ticker);
+  };
+
   const handleInspectStock = (ticker: string) => {
+    if (activeTab !== 'live' || selectedDetailTicker !== ticker) {
+      pushNavState('live', ticker);
+    }
     setSelectedDetailTicker(ticker);
     setActiveTab('live');
     window.scrollTo({ top: 0, behavior: 'smooth' });
   };
+
+  const savedSnapshotsForSession = useMemo(() => {
+    if (!liveScan) return [];
+    return sessionSnapshots.sessionDate === liveScan.sessionDate ? sessionSnapshots.items : [];
+  }, [liveScan, sessionSnapshots]);
+
+  const sessionEntriesCount = useMemo(
+    () => effectiveAlerts.filter((a) => a.kind === 'ENTRY_TRIGGERED').length,
+    [effectiveAlerts]
+  );
 
   const isCodeGroup = activeTab === 'code' || activeTab === 'cli' || activeTab === 'rules';
 
@@ -635,7 +778,11 @@ export default function App() {
             onOpenAlerts={() => handleSelectTab('alerts')}
             onOpenReplay={() => handleSelectTab('replay')}
             selectedDetailTicker={selectedDetailTicker}
-            onSelectDetailTicker={setSelectedDetailTicker}
+            onSelectDetailTicker={handleSelectDetailTicker}
+            onBackFromDetail={() => handleSelectDetailTicker(null)}
+            savedSessionSnapshots={savedSnapshotsForSession}
+            sessionAlertsCount={effectiveAlerts.length}
+            sessionEntriesCount={sessionEntriesCount}
             isDark={isDark}
             onToggleTheme={() => setIsDark((d) => !d)}
             fyersStatus={fyersStatus}

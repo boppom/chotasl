@@ -23,6 +23,7 @@ import {
 import { formatVolCompact } from '../lib/replayEngine';
 import {
   LiveScanResponse,
+  MarketBias,
   StrategyConfig,
   TradeAlert,
   TradeSnapshot,
@@ -36,6 +37,7 @@ import { ActiveOptionState, OptionCapitalCalculator } from './OptionCapitalCalcu
 interface StockDetailViewProps {
   snapshot: TradeSnapshot;
   scan: LiveScanResponse;
+  biasOverride?: MarketBias;
   config: StrategyConfig;
   allSnapshots: TradeSnapshot[];
   onBack: () => void;
@@ -58,6 +60,7 @@ const STATUS_STYLE: Record<TradeStatus, string> = {
 export function StockDetailView({
   snapshot,
   scan,
+  biasOverride,
   config,
   allSnapshots,
   onBack,
@@ -88,8 +91,9 @@ export function StockDetailView({
 
   const clean = cleanTickerName(snapshot.ticker);
   const isFno = (snapshot.segment ?? 'FNO') === 'FNO';
-  const side: 'BUY' | 'SELL' = scan.bias === 'LONG' ? 'BUY' : 'SELL';
-  const optionSide: 'CE' | 'PE' = activeOption?.optionType ?? (scan.bias === 'SHORT' ? 'PE' : 'CE');
+  const effectiveBias: MarketBias = biasOverride ?? scan.bias;
+  const side: 'BUY' | 'SELL' = effectiveBias === 'LONG' ? 'BUY' : 'SELL';
+  const optionSide: 'CE' | 'PE' = activeOption?.optionType ?? (effectiveBias === 'SHORT' ? 'PE' : 'CE');
   const sig = snapshot.activeSignal;
 
   const entry = snapshot.entryPrice ?? sig?.triggerPrice ?? snapshot.currentPrice;
@@ -126,7 +130,7 @@ export function StockDetailView({
     segment: snapshot.segment ?? 'FNO',
     sectorName: snapshot.sectorName,
     fyersSymbol: `NSE:${clean}-EQ`,
-    bias: scan.bias,
+    bias: effectiveBias,
     side,
     time: snapshot.entryTime ?? sig?.candleTime ?? '09:30',
     sessionDate: scan.sessionDate,
@@ -235,12 +239,12 @@ export function StockDetailView({
               <span aria-hidden="true">·</span>
               <span
                 className={
-                  scan.bias === 'LONG'
+                  effectiveBias === 'LONG'
                     ? 'font-mono font-semibold text-emerald-700 dark:text-emerald-400'
                     : 'font-mono font-semibold text-red-700 dark:text-red-400'
                 }
               >
-                {scan.bias} Bias{isFno ? ` · ${optionSide} Side` : ''}
+                {effectiveBias} Bias{isFno ? ` · ${optionSide} Side` : ''}
               </span>
               <span aria-hidden="true">·</span>
               <span className={STATUS_STYLE[snapshot.status]}>{snapshot.status}</span>
@@ -297,7 +301,7 @@ export function StockDetailView({
               <div className="text-[11px] text-slate-500 dark:text-slate-400">
                 Copy stock name or pick ATM option strike to paste into your broker
               </div>
-              <CopyAtmBar ticker={snapshot.ticker} price={snapshot.currentPrice} bias={scan.bias} />
+              <CopyAtmBar ticker={snapshot.ticker} price={snapshot.currentPrice} bias={effectiveBias} />
             </div>
           ) : (
             <div className="flex flex-wrap items-center gap-2.5">
@@ -345,7 +349,7 @@ export function StockDetailView({
         stopLoss={sl}
         targetPrice={target}
         equityQty={qty}
-        bias={scan.bias}
+        bias={effectiveBias}
         isFno={isFno}
         status={snapshot.status}
         bookedHalf={snapshot.bookedHalf}
@@ -421,7 +425,7 @@ export function StockDetailView({
 
             <CandlestickChart
               snapshot={snapshot}
-              bias={scan.bias}
+              bias={effectiveBias}
               emaPeriod={config.emaPeriod}
               fullLength={Math.max(snapshot.evaluatedCandles.length, 40)}
             />
@@ -462,7 +466,7 @@ export function StockDetailView({
               <div className="pb-2 border-b border-slate-100 dark:border-slate-800">
                 <span className="font-semibold text-slate-900 dark:text-white">Step 2 · Lowest-Vol Signal:</span>{' '}
                 {sig
-                  ? `${scan.bias === 'SHORT' ? 'Green' : 'Red'} bar at ${sig.candleTime} IST printed ${formatVolCompact(sig.candleVolume)} < ${formatVolCompact(sig.prevDayLowestVolume)} prior low.`
+                  ? `${effectiveBias === 'SHORT' ? 'Green' : 'Red'} bar at ${sig.candleTime} IST printed ${formatVolCompact(sig.candleVolume)} < ${formatVolCompact(sig.prevDayLowestVolume)} prior low.`
                   : 'Waiting for opposite-color candle with strictly lowest volume after 09:30 IST.'}
               </div>
               <div>

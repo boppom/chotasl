@@ -445,3 +445,11 @@ export interface BacktestReport {
   cached: boolean;
 }
 
+export interface SavedSessionSnapshot {
+  key: string;
+  sessionDate: string;
+  bias: MarketBias;
+  sectorName: string;
+  snapshot: TradeSnapshot;
+  lastSeenIst: string;
+}
