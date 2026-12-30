@@ -1763,11 +1763,21 @@ export function createApiApp() {
     const isAutoTrade = body.autoTrade === true;
     const autoSignalKey =
       typeof body.signalKey === 'string' ? body.signalKey.trim().slice(0, 160) : '';
+    const sourceKindRaw = String(body.sourceKind ?? '').trim().toUpperCase();
+    const sourceKind: 'ALERT_CANDLE' | 'LIVE_ENTRY' | undefined =
+      sourceKindRaw === 'ALERT_CANDLE' || sourceKindRaw === 'LIVE_ENTRY'
+        ? sourceKindRaw
+        : undefined;
+    const signalCandleTime =
+      typeof body.signalCandleTime === 'string'
+        ? body.signalCandleTime.trim().slice(0, 20)
+        : undefined;
     const exitLegRaw = String(body.exitLegMode ?? 'split_50_50').trim().toLowerCase();
     const exitLegMode: 'full_target' | 'split_50_50' | 'sl_only' =
       exitLegRaw === 'full_target' || exitLegRaw === 'sl_only' ? exitLegRaw : 'split_50_50';
     const useLiveQuote = body.useLiveQuote === true && isOption;
     const spotRaw = Number(body.spot);
+    const currentSpotRaw = Number(body.currentSpot);
     const stockSlDistRaw = Number(body.stockSlDist);
     const stockTgtDistRaw = Number(body.stockTgtDist);
     const slippagePct = clampNumber(body.slippagePct, 0.5, 0, 3);
@@ -1913,20 +1923,35 @@ export function createApiApp() {
         Number.isFinite(stockSlDistRaw) && stockSlDistRaw > 0 ? stockSlDistRaw : spotRaw * 0.005;
       const tgtDist =
         Number.isFinite(stockTgtDistRaw) && stockTgtDistRaw > 0 ? stockTgtDistRaw : slDist * 2;
+      // For pre-staged alert-candle SL-Limit orders, project trigger premium above current LTP using spot distance × delta
+      const moveToTriggerSpot =
+        sourceKind === 'ALERT_CANDLE' &&
+        orderType === 'STOP_LIMIT' &&
+        Number.isFinite(currentSpotRaw) &&
+        currentSpotRaw > 0
+          ? Math.max(0, Math.abs(spotRaw - currentSpotRaw))
+          : 0;
+      const projectedTriggerLtp =
+        moveToTriggerSpot > 0
+          ? roundTick(Math.max(baseLtp + 0.05, baseLtp + moveToTriggerSpot * absDelta))
+          : baseLtp;
       const optSlPts = roundTick(
-        Math.min(Math.max(0.05, baseLtp - 0.05), Math.max(0.05, slDist * absDelta))
+        Math.min(
+          Math.max(0.05, projectedTriggerLtp - 0.05),
+          Math.max(0.05, slDist * absDelta)
+        )
       );
       const optTgtPts = roundTick(Math.max(0.05, tgtDist * absDelta));
-      rawStopLoss = roundTick(Math.max(0.05, baseLtp - optSlPts));
+      rawStopLoss = roundTick(Math.max(0.05, projectedTriggerLtp - optSlPts));
       if (orderType === 'LIMIT' && side === 'BUY' && slippagePct > 0) {
         entryPrice = roundTick(
           Math.max(baseLtp + 0.05, baseLtp * (1 + slippagePct / 100))
         );
         appliedSlippagePct = slippagePct;
       } else {
-        entryPrice = baseLtp;
+        entryPrice = projectedTriggerLtp;
       }
-      rawTargetPrice = roundTick(Math.max(entryPrice + 0.05, baseLtp + optTgtPts));
+      rawTargetPrice = roundTick(Math.max(entryPrice + 0.05, projectedTriggerLtp + optTgtPts));
       resolvedLiveSymbol = liveQuote.fyersSymbol || resolvedLiveSymbol;
       resolvedLiveExpiry = liveQuote.expiryDate || resolvedLiveExpiry;
       if (entryPrice <= rawStopLoss) {
@@ -2230,8 +2255,11 @@ export function createApiApp() {
         tpPoints: exitLegMode === 'sl_only' ? 0 : tpPoints,
         exitLegMode,
         status: 'PAPER_PLACED',
+        sourceKind,
+        signalCandleTime: signalCandleTime || undefined,
+        signalKey: autoSignalKey || undefined,
         brokerOrderId: `SIM-${Math.floor(100000 + Math.random() * 899999)}`,
-        brokerMessage: `${isAutoTrade ? 'AUTO · ' : ''}${modeNote}${appliedSlippagePct > 0 ? ` · LIMIT +${appliedSlippagePct}% max slip` : ''}`,
+        brokerMessage: `${isAutoTrade ? 'AUTO · ' : ''}${sourceKind === 'ALERT_CANDLE' ? 'ALERT CANDLE · ' : ''}${modeNote}${appliedSlippagePct > 0 ? ` · LIMIT +${appliedSlippagePct}% max slip` : ''}`,
         fyersPayload,
       };
       if (isAutoTrade && autoSignalKey) {
@@ -2310,8 +2338,11 @@ export function createApiApp() {
         exitLegMode,
         brokerOrderIds: submittedIds.length > 0 ? submittedIds : undefined,
         status: succeeded ? 'FYERS_SUBMITTED' : 'FYERS_FAILED',
+        sourceKind,
+        signalCandleTime: signalCandleTime || undefined,
+        signalKey: autoSignalKey || undefined,
         brokerOrderId: submittedIds.length > 0 ? submittedIds.join(' / ') : undefined,
-        brokerMessage,
+        brokerMessage: `${sourceKind === 'ALERT_CANDLE' ? 'ALERT CANDLE · ' : ''}${brokerMessage}`,
         fyersPayload,
       };
       orderLedger.unshift(record);
@@ -2327,6 +2358,135 @@ export function createApiApp() {
         error: 'Unable to reach Fyers API v3 endpoint from server.',
       });
     }
+  });
+
+  app.post('/api/fyers/orders/cancel', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const localOrderId = typeof body.orderId === 'string' ? body.orderId.trim() : '';
+    const rawIds = Array.isArray(body.brokerOrderIds)
+      ? body.brokerOrderIds
+          .map((x) => String(x ?? '').trim())
+          .filter((x) => /^[A-Za-z0-9_-]{3,40}$/.test(x))
+      : [];
+    const reason =
+      typeof body.reason === 'string' && body.reason.trim()
+        ? body.reason.trim().slice(0, 180)
+        : 'Alert candle invalidated — limit order released.';
+
+    const matched = localOrderId ? orderLedger.find((o) => o.id === localOrderId) : undefined;
+    const requestedMode: 'paper' | 'live' =
+      matched?.mode ?? (String(body.mode ?? 'paper').trim().toLowerCase() === 'live' ? 'live' : 'paper');
+    const ist = getIstNowParts();
+    const releasedAtIst = `${ist.dateStr} ${ist.timeHms} IST`;
+
+    if (matched && matched.status === 'CANCELLED') {
+      res.json({ ok: true, alreadyCancelled: true, cancelledIds: [], failedIds: [], order: matched });
+      return;
+    }
+
+    if (requestedMode === 'paper') {
+      if (matched) {
+        matched.status = 'CANCELLED';
+        matched.cancelledReason = reason;
+        matched.releasedAtIst = releasedAtIst;
+        matched.brokerMessage = `RELEASED · ${reason}`;
+        if (matched.signalKey) {
+          executedAutoSignalKeys.delete(matched.signalKey);
+        }
+      }
+      res.json({
+        ok: true,
+        cancelledIds: matched?.brokerOrderId ? [matched.brokerOrderId] : [],
+        failedIds: [],
+        order: matched,
+      });
+      return;
+    }
+
+    // Live Fyers cancellation via DELETE /api/v3/orders/sync
+    const creds = getFyersCredentials();
+    const tokenInfo = getActiveFyersToken(req);
+    if (tokenInfo.source === 'oauth' && !isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ ok: false, error: 'Forbidden origin for cancelling broker order.' });
+      return;
+    }
+    if (!creds.clientId || !tokenInfo.accessToken) {
+      res.status(400).json({
+        ok: false,
+        error: 'Fyers is not connected. Reconnect Fyers to cancel open live orders.',
+      });
+      return;
+    }
+
+    const idsToCancel =
+      rawIds.length > 0
+        ? rawIds
+        : matched?.brokerOrderIds?.length
+        ? matched.brokerOrderIds
+        : matched?.brokerOrderId
+        ? matched.brokerOrderId
+            .split('/')
+            .map((s) => s.trim())
+            .filter((s) => /^[A-Za-z0-9_-]{3,40}$/.test(s))
+        : [];
+
+    if (idsToCancel.length === 0) {
+      res.status(400).json({ ok: false, error: 'No valid Fyers order ID provided to cancel.' });
+      return;
+    }
+
+    const cancelledIds: string[] = [];
+    const failedIds: { id: string; message: string }[] = [];
+
+    for (const fyersId of idsToCancel.slice(0, 6)) {
+      try {
+        const fResp = await fyersFetch(`${FYERS_API_HOST}/api/v3/orders/sync`, {
+          method: 'DELETE',
+          headers: {
+            Authorization: `${creds.clientId}:${tokenInfo.accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ id: fyersId }),
+          signal: AbortSignal.timeout(10_000),
+        });
+        const data = (await fResp.json()) as { s?: string; message?: string };
+        if (fResp.ok && data.s === 'ok') {
+          cancelledIds.push(fyersId);
+        } else {
+          failedIds.push({
+            id: fyersId,
+            message: data.message || `Cancel failed (HTTP ${fResp.status})`,
+          });
+        }
+      } catch {
+        failedIds.push({ id: fyersId, message: 'Network timeout cancelling Fyers order.' });
+      }
+    }
+
+    const allOk = cancelledIds.length > 0 && failedIds.length === 0;
+    if (matched && cancelledIds.length > 0) {
+      matched.status = 'CANCELLED';
+      matched.cancelledReason = reason;
+      matched.releasedAtIst = releasedAtIst;
+      matched.brokerMessage =
+        failedIds.length > 0
+          ? `PARTIAL RELEASE (${cancelledIds.length}/${idsToCancel.length}) · Check Fyers terminal · ${reason}`
+          : `RELEASED · ${reason}`;
+      if (matched.signalKey) {
+        executedAutoSignalKeys.delete(matched.signalKey);
+      }
+    }
+
+    res.status(allOk ? 200 : cancelledIds.length > 0 ? 207 : 502).json({
+      ok: allOk,
+      cancelledIds,
+      failedIds,
+      order: matched,
+      error:
+        failedIds.length > 0
+          ? failedIds.map((f) => `${f.id}: ${f.message}`).join(' | ')
+          : undefined,
+    });
   });
 
   app.get('/api/live/scan', async (req: Request, res: Response) => {

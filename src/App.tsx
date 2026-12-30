@@ -508,10 +508,54 @@ export default function App() {
     showBrowserNotification(title, message);
   }, []);
 
+  const handleReleaseOrder = useCallback(
+    async (order: BrokerOrderRecord, reason: string): Promise<boolean> => {
+      try {
+        const resp = await fetch('/api/fyers/orders/cancel', {
+          method: 'POST',
+          credentials: 'include',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            orderId: order.id,
+            brokerOrderIds: order.brokerOrderIds,
+            mode: order.mode,
+            reason,
+          }),
+        });
+        const json = (await resp.json()) as {
+          ok?: boolean;
+          order?: BrokerOrderRecord;
+        };
+        if (json.order) {
+          setOrders((prev) => prev.map((o) => (o.id === json.order!.id ? json.order! : o)));
+        } else if (resp.ok || json.ok) {
+          setOrders((prev) =>
+            prev.map((o) =>
+              o.id === order.id
+                ? {
+                    ...o,
+                    status: 'CANCELLED',
+                    cancelledReason: reason,
+                    brokerMessage: `RELEASED · ${reason}`,
+                  }
+                : o
+            )
+          );
+        }
+        return Boolean(resp.ok && json.ok);
+      } catch {
+        return false;
+      }
+    },
+    []
+  );
+
   const autoTrader = useAutoTrader({
     liveScan,
+    orders,
     fyersStatus,
     onOrderSubmitted: handleAutoOrderSubmitted,
+    onReleaseOrder: handleReleaseOrder,
     onEnsureAutoPoll: handleEnsureAutoPoll,
     onNotify: handleAutoNotify,
   });
@@ -818,6 +862,8 @@ export default function App() {
             onToggleTheme={() => setIsDark((d) => !d)}
             fyersStatus={fyersStatus}
             autoTrader={autoTrader}
+            orders={orders}
+            onReleaseOrder={handleReleaseOrder}
           />
         )}
 
@@ -840,6 +886,7 @@ export default function App() {
         {activeTab === 'fyers' && (
           <OrdersLedgerView
             orders={orders}
+            onReleaseOrder={handleReleaseOrder}
             onRefresh={() => {
               void fetchOrders();
               void fetchFyersStatus();

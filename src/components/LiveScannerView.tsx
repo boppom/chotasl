@@ -22,6 +22,7 @@ import {
   AutoTradeConfig,
   AutoTradeLogEntry,
   BiasMode,
+  BrokerOrderRecord,
   FyersStatusResponse,
   LiveScanResponse,
   MarketBias,
@@ -33,6 +34,7 @@ import {
 } from '../types/strategy';
 import { AdvanceDeclinePanel } from './AdvanceDeclinePanel';
 import { AutoTradePanel } from './AutoTradePanel';
+import { PreparedLimitOrdersPanel } from './PreparedLimitOrdersPanel';
 import { StockDetailView } from './StockDetailView';
 
 interface LiveScannerViewProps {
@@ -77,6 +79,8 @@ interface LiveScannerViewProps {
     clearLogs: () => void;
     togglePlay: () => void;
   };
+  orders: BrokerOrderRecord[];
+  onReleaseOrder: (order: BrokerOrderRecord, reason: string) => Promise<boolean>;
 }
 
 type SegmentFilter = 'ALL' | 'FNO' | 'CASH';
@@ -124,6 +128,8 @@ export function LiveScannerView({
   onToggleTheme,
   fyersStatus,
   autoTrader,
+  orders,
+  onReleaseOrder,
 }: LiveScannerViewProps) {
   const [segmentFilter, setSegmentFilter] = useState<SegmentFilter>('ALL');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
@@ -774,6 +780,18 @@ export function LiveScannerView({
         onTogglePlay={autoTrader.togglePlay}
         fyersStatus={fyersStatus}
         isMarketOpen={Boolean(scan?.isMarketOpen)}
+      />
+
+      {/* Prepared SL-Limit Orders from Active Alert Candles */}
+      <PreparedLimitOrdersPanel
+        scan={scan}
+        orders={orders}
+        defaultLots={autoTrader.config.lots}
+        onOpenTradeTicket={onOpenTradeTicket}
+        onInspectStock={(ticker) => onSelectDetailTicker(ticker)}
+        onReleaseOrder={async (ord, reason) => {
+          await onReleaseOrder(ord, reason);
+        }}
       />
 
       {/* Error Banner */}

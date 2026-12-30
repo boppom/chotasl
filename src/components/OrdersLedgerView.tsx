@@ -8,6 +8,7 @@ import { FyersConnectCard } from './FyersConnectCard';
 
 interface OrdersLedgerViewProps {
   orders: BrokerOrderRecord[];
+  onReleaseOrder?: (order: BrokerOrderRecord, reason: string) => Promise<boolean>;
   onRefresh: () => void;
   fyersOrderbook: FyersOrderbookItem[];
   fyersOrderbookLoading: boolean;
@@ -24,6 +25,7 @@ interface OrdersLedgerViewProps {
 
 export function OrdersLedgerView({
   orders,
+  onReleaseOrder,
   onRefresh,
   fyersOrderbook,
   fyersOrderbookLoading,
@@ -38,6 +40,7 @@ export function OrdersLedgerView({
   onDisconnectFyers,
 }: OrdersLedgerViewProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [releasingId, setReleasingId] = useState<string | null>(null);
 
   const handleCopySymbol = async (id: string, ticker: string) => {
     await copyToClipboard(cleanTickerName(ticker));
@@ -270,6 +273,11 @@ export function OrdersLedgerView({
                         AUTO
                       </span>
                     )}
+                    {ord.sourceKind === 'ALERT_CANDLE' && (
+                      <span className="font-bold text-indigo-600 dark:text-indigo-300">
+                        ALERT CANDLE
+                      </span>
+                    )}
                     {isOpt && (
                       <span className="font-bold text-blue-700 dark:text-sky-400">
                         OPT
@@ -300,22 +308,46 @@ export function OrdersLedgerView({
                       {copiedId === ord.id ? 'Copied' : 'Copy'}
                     </button>
                   </div>
-                  <span
-                    className={`text-[11px] font-mono font-semibold ${
-                      ord.status === 'FYERS_SUBMITTED'
-                        ? 'text-emerald-700 dark:text-emerald-400'
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`text-[11px] font-mono font-semibold ${
+                        ord.status === 'FYERS_SUBMITTED'
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : ord.status === 'FYERS_FAILED'
+                          ? 'text-red-700 dark:text-red-400'
+                          : ord.status === 'CANCELLED'
+                          ? 'text-slate-400 dark:text-slate-500 line-through'
+                          : 'text-blue-700 dark:text-sky-400'
+                      }`}
+                    >
+                      {ord.brokerOrderId || ord.id}
+                      {ord.status === 'FYERS_SUBMITTED'
+                        ? ' · SUBMITTED'
                         : ord.status === 'FYERS_FAILED'
-                        ? 'text-red-700 dark:text-red-400'
-                        : 'text-blue-700 dark:text-sky-400'
-                    }`}
-                  >
-                    {ord.brokerOrderId || ord.id}
-                    {ord.status === 'FYERS_SUBMITTED'
-                      ? ' · SUBMITTED'
-                      : ord.status === 'FYERS_FAILED'
-                      ? ' · REJECTED'
-                      : ''}
-                  </span>
+                        ? ' · REJECTED'
+                        : ord.status === 'CANCELLED'
+                        ? ' · RELEASED'
+                        : ''}
+                    </span>
+                    {onReleaseOrder &&
+                      (ord.status === 'PAPER_PLACED' || ord.status === 'FYERS_SUBMITTED') && (
+                        <button
+                          type="button"
+                          disabled={releasingId === ord.id}
+                          onClick={async () => {
+                            setReleasingId(ord.id);
+                            try {
+                              await onReleaseOrder(ord, 'Released manually from Trade Book.');
+                            } finally {
+                              setReleasingId(null);
+                            }
+                          }}
+                          className="min-h-[28px] px-2 text-[10px] font-semibold rounded border border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/50 disabled:opacity-50"
+                        >
+                          {releasingId === ord.id ? 'Releasing…' : 'Release'}
+                        </button>
+                      )}
+                  </div>
                 </div>
 
                 <div className="grid grid-cols-2 sm:grid-cols-6 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs font-mono tabular-nums">

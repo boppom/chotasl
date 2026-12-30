@@ -308,8 +308,13 @@ export interface BrokerOrderRecord {
   tpPoints?: number;
   exitLegMode?: 'full_target' | 'split_50_50' | 'sl_only';
   brokerOrderIds?: string[];
-  status: 'PAPER_PLACED' | 'FYERS_SUBMITTED' | 'FYERS_FAILED';
+  status: 'PAPER_PLACED' | 'FYERS_SUBMITTED' | 'FYERS_FAILED' | 'CANCELLED';
   autoTrade?: boolean;
+  sourceKind?: 'ALERT_CANDLE' | 'LIVE_ENTRY';
+  signalCandleTime?: string;
+  signalKey?: string;
+  cancelledReason?: string;
+  releasedAtIst?: string;
   brokerOrderId?: string;
   brokerMessage: string;
   fyersPayload: Record<string, unknown>;
@@ -343,9 +348,10 @@ export interface FyersOrderbookResponse {
 
 export interface AutoTradeConfig {
   mode: 'paper' | 'live';
+  triggerOn: 'ALERT_CANDLE' | 'ENTRY_TRIGGERED';
   lots: number;
   exitLegMode: 'split_50_50' | 'sl_only' | 'full_target';
-  orderType: 'MARKET' | 'LIMIT';
+  orderType: 'MARKET' | 'LIMIT' | 'STOP_LIMIT';
   slippagePct: number;
   maxTradesPerDay: number;
 }
@@ -356,7 +362,7 @@ export interface AutoTradeLogEntry {
   ticker: string;
   contractLabel: string;
   mode: 'paper' | 'live';
-  status: 'PLACED' | 'SKIPPED' | 'ERROR' | 'PAUSED';
+  status: 'PLACED' | 'RELEASED' | 'SKIPPED' | 'ERROR' | 'PAUSED';
   message: string;
 }
 

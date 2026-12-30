@@ -444,6 +444,8 @@ export function TradeTicketSheet({
         entryPrice: effectiveOrderEntry,
         stopLoss: safeSl,
         targetPrice: safeTarget,
+        sourceKind: alert.kind === 'ENTRY_TRIGGERED' ? 'LIVE_ENTRY' : 'ALERT_CANDLE',
+        signalCandleTime: alert.time,
       };
       if (isOption) {
         payload.optionType = optionType;
@@ -850,6 +852,11 @@ export function TradeTicketSheet({
                 </button>
               ))}
             </div>
+            {orderType === 'STOP_LIMIT' && alert.kind !== 'ENTRY_TRIGGERED' && (
+              <p className="text-[11px] text-indigo-700 dark:text-indigo-300 pt-0.5">
+                Prepared for alert candle {alert.time} IST — Fyers waits at your trigger level and auto-releases if the candle fails or trails (when Auto-Trade is playing).
+              </p>
+            )}
             {orderType === 'LIMIT' && (
               <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
                 <div className="flex items-center gap-2">

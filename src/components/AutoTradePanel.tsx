@@ -118,11 +118,19 @@ export function AutoTradePanel({
                   : 'Paused'}
               </span>
               <span className="font-mono text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                {config.lots}L · {config.orderType === 'LIMIT' ? `LIMIT +${config.slippagePct}%` : 'MKT'} · {tradesToday}/{config.maxTradesPerDay} today
+                {config.triggerOn === 'ALERT_CANDLE' ? 'Alert Candle' : 'Triggered'} · {config.lots}L ·{' '}
+                {config.orderType === 'STOP_LIMIT'
+                  ? 'SL-Limit'
+                  : config.orderType === 'LIMIT'
+                  ? `LIMIT +${config.slippagePct}%`
+                  : 'MKT'}{' '}
+                · {tradesToday}/{config.maxTradesPerDay} slots
               </span>
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
-              F&amp;O options only (BUY CE/PE) · Cash intraday stocks excluded
+              {config.triggerOn === 'ALERT_CANDLE'
+                ? 'Stages SL-Limit orders on alert candles & auto-releases failed/trailed ones'
+                : 'F&O options only (BUY CE/PE) · Cash intraday stocks excluded'}
               {isLiveMode && !isMarketOpen ? ' · Waiting for market open (09:15–15:30 IST)' : ''}
             </p>
           </div>
@@ -154,7 +162,7 @@ export function AutoTradePanel({
       {/* Expandable Settings & Activity Log */}
       {expanded && (
         <div className="px-3.5 sm:px-4 pb-4 pt-3 border-t border-slate-200/80 dark:border-slate-800 space-y-4">
-          <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 text-xs">
+          <div className="grid grid-cols-2 sm:grid-cols-7 gap-2.5 text-xs">
             {/* Mode */}
             <div className="col-span-2 sm:col-span-1 space-y-1">
               <span className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
@@ -251,6 +259,26 @@ export function AutoTradePanel({
               </select>
             </label>
 
+            {/* Trigger Mode */}
+            <label className="space-y-1">
+              <span className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                Trigger On
+              </span>
+              <select
+                value={config.triggerOn}
+                onChange={(e) =>
+                  onUpdateConfig({
+                    triggerOn:
+                      e.target.value === 'ENTRY_TRIGGERED' ? 'ENTRY_TRIGGERED' : 'ALERT_CANDLE',
+                  })
+                }
+                className="w-full min-h-[38px] px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
+              >
+                <option value="ALERT_CANDLE">Alert Candle</option>
+                <option value="ENTRY_TRIGGERED">Triggered Entry</option>
+              </select>
+            </label>
+
             {/* Order Type */}
             <label className="space-y-1">
               <span className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
@@ -260,11 +288,17 @@ export function AutoTradePanel({
                 value={config.orderType}
                 onChange={(e) =>
                   onUpdateConfig({
-                    orderType: e.target.value === 'LIMIT' ? 'LIMIT' : 'MARKET',
+                    orderType:
+                      e.target.value === 'LIMIT'
+                        ? 'LIMIT'
+                        : e.target.value === 'MARKET'
+                        ? 'MARKET'
+                        : 'STOP_LIMIT',
                   })
                 }
                 className="w-full min-h-[38px] px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
               >
+                <option value="STOP_LIMIT">SL-Limit</option>
                 <option value="LIMIT">Limit + Slip</option>
                 <option value="MARKET">Market</option>
               </select>
@@ -393,6 +427,8 @@ export function AutoTradePanel({
                         className={`font-mono font-bold ${
                           entry.status === 'PLACED'
                             ? 'text-emerald-700 dark:text-emerald-400'
+                            : entry.status === 'RELEASED'
+                            ? 'text-indigo-700 dark:text-indigo-400'
                             : entry.status === 'ERROR'
                             ? 'text-red-700 dark:text-red-400'
                             : entry.status === 'PAUSED'
