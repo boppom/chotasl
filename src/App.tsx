@@ -34,6 +34,8 @@ import {
   BiasMode,
   BrokerOrderRecord,
   DEFAULT_CONFIG,
+  FyersOrderbookItem,
+  FyersOrderbookResponse,
   FyersStatusResponse,
   LiveScanResponse,
   MarketBias,
@@ -170,6 +172,10 @@ export default function App() {
   });
 
   const [orders, setOrders] = useState<BrokerOrderRecord[]>([]);
+  const [fyersOrderbook, setFyersOrderbook] = useState<FyersOrderbookItem[]>([]);
+  const [fyersOrderbookLoading, setFyersOrderbookLoading] = useState<boolean>(false);
+  const [fyersOrderbookError, setFyersOrderbookError] = useState<string | null>(null);
+  const [fyersOrderbookFetchedAt, setFyersOrderbookFetchedAt] = useState<string | null>(null);
   const [fyersStatus, setFyersStatus] = useState<FyersStatusResponse | null>(null);
   const [ticketAlert, setTicketAlert] = useState<TradeAlert | null>(null);
   const [ticketMode, setTicketMode] = useState<'paper' | 'live'>('paper');
@@ -269,6 +275,31 @@ export default function App() {
       // Non-blocking background check
     }
   }, []);
+
+  const fetchFyersOrderbook = useCallback(async () => {
+    setFyersOrderbookLoading(true);
+    setFyersOrderbookError(null);
+    try {
+      const resp = await fetch('/api/fyers/orderbook', { credentials: 'include' });
+      const j = (await resp.json()) as FyersOrderbookResponse;
+      if (!resp.ok || !j.ok) {
+        setFyersOrderbookError(j.error || `Unable to sync Fyers orderbook (HTTP ${resp.status}).`);
+        return;
+      }
+      setFyersOrderbook(j.orders ?? []);
+      setFyersOrderbookFetchedAt(j.fetchedAtIst || null);
+    } catch {
+      setFyersOrderbookError('Could not reach /api/fyers/orderbook.');
+    } finally {
+      setFyersOrderbookLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (activeTab === 'fyers' && fyersStatus?.configured) {
+      void fetchFyersOrderbook();
+    }
+  }, [activeTab, fyersStatus?.configured, fetchFyersOrderbook]);
 
   const runLiveScan = useCallback(
     async (force = false) => {
@@ -812,7 +843,13 @@ export default function App() {
             onRefresh={() => {
               void fetchOrders();
               void fetchFyersStatus();
+              if (fyersStatus?.configured) void fetchFyersOrderbook();
             }}
+            fyersOrderbook={fyersOrderbook}
+            fyersOrderbookLoading={fyersOrderbookLoading}
+            fyersOrderbookError={fyersOrderbookError}
+            fyersOrderbookFetchedAt={fyersOrderbookFetchedAt}
+            onSyncFyersOrderbook={() => void fetchFyersOrderbook()}
             fyersStatus={fyersStatus}
             fyersConnecting={fyersOAuth.connecting}
             fyersDisconnecting={fyersOAuth.disconnecting}

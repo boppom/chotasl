@@ -3,12 +3,17 @@ import { Check, Copy, RefreshCw } from 'lucide-react';
 import { cleanTickerName, copyToClipboard } from '../lib/atmStrike';
 import { formatInr, formatPct, getEquityCapitalMetrics } from '../lib/optionPricing';
 import { FyersAuthMessage } from '../hooks/useFyersOAuth';
-import { BrokerOrderRecord, FyersStatusResponse } from '../types/strategy';
+import { BrokerOrderRecord, FyersOrderbookItem, FyersStatusResponse } from '../types/strategy';
 import { FyersConnectCard } from './FyersConnectCard';
 
 interface OrdersLedgerViewProps {
   orders: BrokerOrderRecord[];
   onRefresh: () => void;
+  fyersOrderbook: FyersOrderbookItem[];
+  fyersOrderbookLoading: boolean;
+  fyersOrderbookError: string | null;
+  fyersOrderbookFetchedAt: string | null;
+  onSyncFyersOrderbook: () => void;
   fyersStatus: FyersStatusResponse | null;
   fyersConnecting: boolean;
   fyersDisconnecting: boolean;
@@ -20,6 +25,11 @@ interface OrdersLedgerViewProps {
 export function OrdersLedgerView({
   orders,
   onRefresh,
+  fyersOrderbook,
+  fyersOrderbookLoading,
+  fyersOrderbookError,
+  fyersOrderbookFetchedAt,
+  onSyncFyersOrderbook,
   fyersStatus,
   fyersConnecting,
   fyersDisconnecting,
@@ -46,13 +56,167 @@ export function OrdersLedgerView({
         onDisconnect={onDisconnectFyers}
       />
 
-      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
+      {/* Live Fyers Orderbook (synced directly from Fyers /api/v3/orders — includes manual broker app orders) */}
+      <section className="space-y-4">
+        <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
+          <div className="space-y-1">
+            <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+              Live Fyers Orderbook
+            </h1>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Pulled directly from your Fyers account — shows actual fill prices for both manual Fyers app orders and auto/API trades
+              {fyersOrderbookFetchedAt ? ` · Synced ${fyersOrderbookFetchedAt}` : ''}.
+            </p>
+          </div>
+
+          <button
+            type="button"
+            onClick={onSyncFyersOrderbook}
+            disabled={fyersOrderbookLoading || !fyersStatus?.configured}
+            className="min-h-[40px] inline-flex items-center gap-1.5 px-3.5 text-xs font-semibold text-white bg-slate-900 hover:bg-slate-800 dark:bg-blue-600 dark:hover:bg-blue-500 rounded-lg disabled:opacity-50 whitespace-nowrap"
+          >
+            <RefreshCw
+              className={`w-3.5 h-3.5 ${fyersOrderbookLoading ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
+            {fyersOrderbookLoading ? 'Syncing...' : 'Sync Fyers Orderbook'}
+          </button>
+        </div>
+
+        {!fyersStatus?.configured ? (
+          <div className="p-6 text-center rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
+            Connect Fyers above to pull your real live orders and actual fill prices.
+          </div>
+        ) : fyersOrderbookError ? (
+          <div className="p-4 rounded-2xl bg-red-50 dark:bg-red-950/30 border border-red-200 dark:border-red-900/60 text-xs text-red-700 dark:text-red-300">
+            {fyersOrderbookError}
+          </div>
+        ) : fyersOrderbook.length === 0 ? (
+          <div className="p-8 text-center rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-1">
+            <p className="text-sm font-medium text-slate-800 dark:text-slate-200">
+              {fyersOrderbookFetchedAt ? 'No orders in Fyers orderbook today' : 'Click Sync Fyers Orderbook to load today’s orders'}
+            </p>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Orders placed manually in Fyers Web/App or via this app appear here with actual fill prices.
+            </p>
+          </div>
+        ) : (
+          <div className="space-y-2.5">
+            {fyersOrderbook.map((item) => {
+              const displayPrice =
+                item.tradedPrice > 0
+                  ? item.tradedPrice
+                  : item.limitPrice > 0
+                  ? item.limitPrice
+                  : item.stopPrice;
+              const priceLabel =
+                item.tradedPrice > 0
+                  ? 'Fill Price'
+                  : item.limitPrice > 0
+                  ? 'Limit Price'
+                  : item.stopPrice > 0
+                  ? 'Stop Price'
+                  : 'Order Price';
+              const statusCls =
+                item.status === 'FILLED'
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : item.status === 'REJECTED'
+                  ? 'text-red-700 dark:text-red-400'
+                  : item.status === 'PENDING' || item.status === 'TRANSIT'
+                  ? 'text-amber-700 dark:text-amber-400'
+                  : 'text-slate-500 dark:text-slate-400';
+              return (
+                <div
+                  key={item.id || `${item.symbol}-${item.orderDateTime}`}
+                  className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-2.5"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2 text-xs font-mono">
+                      <span
+                        className={`font-bold ${
+                          item.side === 'BUY'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : 'text-red-700 dark:text-red-400'
+                        }`}
+                      >
+                        {item.side}
+                      </span>
+                      <span className="text-sm font-bold text-slate-900 dark:text-white">
+                        {item.symbol}
+                      </span>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {item.orderType} · {item.productType || 'INTRADAY'}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleCopySymbol(`fy-${item.id}`, item.symbol)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] rounded border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800"
+                      >
+                        {copiedId === `fy-${item.id}` ? (
+                          <Check className="w-3 h-3 text-emerald-600" aria-hidden="true" />
+                        ) : (
+                          <Copy className="w-3 h-3" aria-hidden="true" />
+                        )}
+                        {copiedId === `fy-${item.id}` ? 'Copied' : 'Copy'}
+                      </button>
+                    </div>
+                    <span className={`text-[11px] font-mono font-bold ${statusCls}`}>
+                      {item.status}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs font-mono tabular-nums">
+                    <div>
+                      <div className="text-[10px] text-slate-400">{priceLabel}</div>
+                      <div className="font-semibold text-slate-900 dark:text-white">
+                        {displayPrice > 0 ? `₹${displayPrice.toFixed(2)}` : 'MKT'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-400">Filled / Qty</div>
+                      <div className="font-semibold text-slate-900 dark:text-white">
+                        {item.filledQty} / {item.qty}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-400">Order Time</div>
+                      <div className="font-medium text-slate-700 dark:text-slate-300">
+                        {item.orderDateTime || '—'}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-400">Fyers Order ID</div>
+                      <div className="font-medium text-slate-700 dark:text-slate-300 truncate">
+                        {item.id || '—'}
+                      </div>
+                    </div>
+                  </div>
+
+                  {item.message && (
+                    <div
+                      className={`text-[11px] ${
+                        item.status === 'REJECTED'
+                          ? 'text-red-700 dark:text-red-400'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      {item.message}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </section>
+
+      <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pt-2 pb-5 border-b border-slate-200 dark:border-slate-800">
         <div className="space-y-1">
-          <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-            Trade Book (Paper &amp; Live)
-          </h1>
+          <h2 className="text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white">
+            App Session Trade Book (Paper &amp; Submitted)
+          </h2>
           <p className="text-xs text-slate-500 dark:text-slate-400">
-            Track paper and live Fyers entries, stop losses, 1:2 targets, and copy symbols directly to your broker.
+            In-memory paper trades and orders submitted through this server instance.
           </p>
         </div>
 

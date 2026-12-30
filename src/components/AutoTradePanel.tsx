@@ -118,7 +118,7 @@ export function AutoTradePanel({
                   : 'Paused'}
               </span>
               <span className="font-mono text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                {config.lots}L · {tradesToday}/{config.maxTradesPerDay} today
+                {config.lots}L · {config.orderType === 'LIMIT' ? `LIMIT +${config.slippagePct}%` : 'MKT'} · {tradesToday}/{config.maxTradesPerDay} today
               </span>
             </div>
             <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
@@ -154,7 +154,7 @@ export function AutoTradePanel({
       {/* Expandable Settings & Activity Log */}
       {expanded && (
         <div className="px-3.5 sm:px-4 pb-4 pt-3 border-t border-slate-200/80 dark:border-slate-800 space-y-4">
-          <div className="grid grid-cols-2 sm:grid-cols-5 gap-2.5 text-xs">
+          <div className="grid grid-cols-2 sm:grid-cols-6 gap-2.5 text-xs">
             {/* Mode */}
             <div className="col-span-2 sm:col-span-1 space-y-1">
               <span className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
@@ -265,8 +265,30 @@ export function AutoTradePanel({
                 }
                 className="w-full min-h-[38px] px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white"
               >
+                <option value="LIMIT">Limit + Slip</option>
                 <option value="MARKET">Market</option>
-                <option value="LIMIT">Limit (LTP)</option>
+              </select>
+            </label>
+
+            {/* Max Slippage % */}
+            <label className="space-y-1">
+              <span className="block text-[10px] font-medium text-slate-500 dark:text-slate-400">
+                Max Slippage
+              </span>
+              <select
+                value={String(config.slippagePct)}
+                disabled={config.orderType !== 'LIMIT'}
+                onChange={(e) =>
+                  onUpdateConfig({ slippagePct: Number(e.target.value) })
+                }
+                className="w-full min-h-[38px] px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs text-slate-900 dark:text-white disabled:opacity-50"
+              >
+                <option value="0">0% (exact)</option>
+                <option value="0.25">+0.25%</option>
+                <option value="0.5">+0.5%</option>
+                <option value="1">+1.0%</option>
+                <option value="1.5">+1.5%</option>
+                <option value="2">+2.0%</option>
               </select>
             </label>
 

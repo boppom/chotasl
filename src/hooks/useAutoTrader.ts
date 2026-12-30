@@ -22,7 +22,8 @@ const DEFAULT_AUTO_CONFIG: AutoTradeConfig = {
   mode: 'paper',
   lots: 1,
   exitLegMode: 'split_50_50',
-  orderType: 'MARKET',
+  orderType: 'LIMIT',
+  slippagePct: 0.5,
   maxTradesPerDay: 5,
 };
 
@@ -67,7 +68,11 @@ export function useAutoTrader({
             parsed.exitLegMode === 'sl_only' || parsed.exitLegMode === 'full_target'
               ? parsed.exitLegMode
               : 'split_50_50',
-          orderType: parsed.orderType === 'LIMIT' ? 'LIMIT' : 'MARKET',
+          orderType: parsed.orderType === 'MARKET' ? 'MARKET' : 'LIMIT',
+          slippagePct:
+            typeof parsed.slippagePct === 'number' && Number.isFinite(parsed.slippagePct)
+              ? Math.max(0, Math.min(3, parsed.slippagePct))
+              : 0.5,
           maxTradesPerDay: Math.max(1, Math.min(20, Math.round(Number(parsed.maxTradesPerDay) || 5))),
         };
       }
@@ -179,6 +184,10 @@ export function useAutoTrader({
       ...prev,
       ...patch,
       lots: patch.lots !== undefined ? Math.max(1, Math.min(50, Math.round(patch.lots))) : prev.lots,
+      slippagePct:
+        patch.slippagePct !== undefined
+          ? Math.max(0, Math.min(3, Number(patch.slippagePct)))
+          : prev.slippagePct,
       maxTradesPerDay:
         patch.maxTradesPerDay !== undefined
           ? Math.max(1, Math.min(20, Math.round(patch.maxTradesPerDay)))
@@ -352,6 +361,7 @@ export function useAutoTrader({
                 lots: config.lots,
                 side: 'BUY',
                 orderType: config.orderType,
+                slippagePct: config.orderType === 'LIMIT' ? config.slippagePct : 0,
                 mode: config.mode,
                 exitLegMode: config.exitLegMode,
                 confirmLive: config.mode === 'live' && liveConfirmed,
@@ -394,7 +404,9 @@ export function useAutoTrader({
             setTradesToday(tradesTodayCountRef.current);
             persistHandled();
             const o = json.order;
-            const msg = `${config.mode === 'live' ? 'LIVE' : 'PAPER'} BUY ${o.lots ?? config.lots}L (${o.qty}) @ ₹${o.entryPrice.toFixed(2)} · SL ₹${o.stopLoss.toFixed(2)} · Tgt ₹${o.targetPrice.toFixed(2)}`;
+            const slipLabel =
+              config.orderType === 'LIMIT' ? ` LIMIT (+${config.slippagePct}%)` : ' MKT';
+            const msg = `${config.mode === 'live' ? 'LIVE' : 'PAPER'} BUY ${o.lots ?? config.lots}L (${o.qty})${slipLabel} @ ₹${o.entryPrice.toFixed(2)} · SL ₹${o.stopLoss.toFixed(2)} · Tgt ₹${o.targetPrice.toFixed(2)}`;
             appendLog({
               ticker: alert.ticker,
               contractLabel: o.contractLabel || contractLabel,

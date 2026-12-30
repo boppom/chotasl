@@ -986,6 +986,125 @@ export function createApiApp() {
     res.json({ orders: orderLedger });
   });
 
+  app.get('/api/fyers/orderbook', async (req: Request, res: Response) => {
+    const creds = getFyersCredentials();
+    const tokenInfo = getActiveFyersToken(req);
+    if (tokenInfo.source === 'oauth' && req.headers.origin && !isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ ok: false, orders: [], error: 'Forbidden origin for broker orderbook.' });
+      return;
+    }
+    if (!creds.clientId || !tokenInfo.accessToken) {
+      res.status(400).json({
+        ok: false,
+        orders: [],
+        error: 'Fyers is not connected yet. Connect Fyers first to sync your live orderbook.',
+      });
+      return;
+    }
+
+    try {
+      const fResp = await fyersFetch(`${FYERS_API_HOST}/api/v3/orders`, {
+        method: 'GET',
+        headers: {
+          Authorization: `${creds.clientId}:${tokenInfo.accessToken}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(10_000),
+      });
+
+      const raw = (await fResp.json()) as {
+        s?: string;
+        code?: number;
+        message?: string;
+        orderBook?: Array<{
+          id?: string;
+          symbol?: string;
+          side?: number;
+          type?: number;
+          status?: number;
+          qty?: number;
+          filledQty?: number;
+          remainingQuantity?: number;
+          tradedPrice?: number;
+          limitPrice?: number;
+          stopPrice?: number;
+          productType?: string;
+          orderDateTime?: string;
+          message?: string;
+          source?: string;
+        }>;
+      };
+
+      if (!fResp.ok || raw.s !== 'ok') {
+        res.status(fResp.status >= 400 ? fResp.status : 502).json({
+          ok: false,
+          orders: [],
+          error: raw.message || `Fyers orderbook request failed (HTTP ${fResp.status}).`,
+        });
+        return;
+      }
+
+      const mapOrderType = (t?: number): 'LIMIT' | 'MARKET' | 'SL-M' | 'SL-L' | 'OTHER' => {
+        if (t === 1) return 'LIMIT';
+        if (t === 2) return 'MARKET';
+        if (t === 3) return 'SL-M';
+        if (t === 4) return 'SL-L';
+        return 'OTHER';
+      };
+
+      const mapStatus = (
+        s?: number
+      ): 'FILLED' | 'PENDING' | 'REJECTED' | 'CANCELLED' | 'TRANSIT' | 'OTHER' => {
+        if (s === 2) return 'FILLED';
+        if (s === 6) return 'PENDING';
+        if (s === 5) return 'REJECTED';
+        if (s === 1) return 'CANCELLED';
+        if (s === 4) return 'TRANSIT';
+        return 'OTHER';
+      };
+
+      const orders = (raw.orderBook ?? []).map((row) => ({
+        id: String(row.id ?? ''),
+        symbol: String(row.symbol ?? ''),
+        side: Number(row.side) === -1 ? ('SELL' as const) : ('BUY' as const),
+        orderType: mapOrderType(row.type),
+        status: mapStatus(row.status),
+        statusCode: Number(row.status) || 0,
+        qty: Math.max(0, Math.round(Number(row.qty) || 0)),
+        filledQty: Math.max(0, Math.round(Number(row.filledQty) || 0)),
+        remainingQty: Math.max(0, Math.round(Number(row.remainingQuantity) || 0)),
+        tradedPrice: round2(Number(row.tradedPrice) || 0),
+        limitPrice: round2(Number(row.limitPrice) || 0),
+        stopPrice: round2(Number(row.stopPrice) || 0),
+        productType: String(row.productType ?? ''),
+        orderDateTime: String(row.orderDateTime ?? ''),
+        message: String(row.message ?? ''),
+        source: String(row.source ?? ''),
+      }));
+
+      // Sort newest first when orderDateTime is parseable
+      orders.sort((a, b) => {
+        const ta = Date.parse(a.orderDateTime.replace(/-/g, ' '));
+        const tb = Date.parse(b.orderDateTime.replace(/-/g, ' '));
+        if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return tb - ta;
+        return b.id.localeCompare(a.id);
+      });
+
+      const ist = getIstNowParts();
+      res.json({
+        ok: true,
+        orders,
+        fetchedAtIst: `${ist.dateStr} ${ist.timeHms} IST`,
+      });
+    } catch {
+      res.status(502).json({
+        ok: false,
+        orders: [],
+        error: 'Could not reach Fyers orderbook API (/api/v3/orders).',
+      });
+    }
+  });
+
   const backtestDataCache = new Map<
     BacktestTimeframe,
     { expiresAt: number; sectors: MultiDayIndexSeries[]; stocks: MultiDaySymbolSeries[] }
@@ -1411,6 +1530,11 @@ export function createApiApp() {
     const spotRaw = Number(body.spot);
     const stockSlDistRaw = Number(body.stockSlDist);
     const stockTgtDistRaw = Number(body.stockTgtDist);
+    const slippagePct = clampNumber(body.slippagePct, 0.5, 0, 3);
+    let appliedSlippagePct =
+      !useLiveQuote && orderType === 'LIMIT' && Number(body.slippagePct) > 0
+        ? slippagePct
+        : 0;
     let qty = Math.round(Number(body.qty));
     let entryPrice = Number(body.entryPrice);
     let rawStopLoss = Number(body.stopLoss);
@@ -1532,18 +1656,26 @@ export function createApiApp() {
       }
       const liveLot = liveQuote.lotSize > 0 ? liveQuote.lotSize : getEstimatedLotSize(ticker, spotRaw);
       qty = requestedLots * liveLot;
-      entryPrice = roundTick(Math.max(0.05, Number(liveQuote.premium) || 0.05));
+      const baseLtp = roundTick(Math.max(0.05, Number(liveQuote.premium) || 0.05));
       const absDelta = Math.max(0.15, Math.min(0.95, Math.abs(Number(liveQuote.delta) || 0.5)));
       const slDist =
         Number.isFinite(stockSlDistRaw) && stockSlDistRaw > 0 ? stockSlDistRaw : spotRaw * 0.005;
       const tgtDist =
         Number.isFinite(stockTgtDistRaw) && stockTgtDistRaw > 0 ? stockTgtDistRaw : slDist * 2;
       const optSlPts = roundTick(
-        Math.min(Math.max(0.05, entryPrice - 0.05), Math.max(0.05, slDist * absDelta))
+        Math.min(Math.max(0.05, baseLtp - 0.05), Math.max(0.05, slDist * absDelta))
       );
       const optTgtPts = roundTick(Math.max(0.05, tgtDist * absDelta));
-      rawStopLoss = roundTick(Math.max(0.05, entryPrice - optSlPts));
-      rawTargetPrice = roundTick(entryPrice + optTgtPts);
+      rawStopLoss = roundTick(Math.max(0.05, baseLtp - optSlPts));
+      if (orderType === 'LIMIT' && side === 'BUY' && slippagePct > 0) {
+        entryPrice = roundTick(
+          Math.max(baseLtp + 0.05, baseLtp * (1 + slippagePct / 100))
+        );
+        appliedSlippagePct = slippagePct;
+      } else {
+        entryPrice = baseLtp;
+      }
+      rawTargetPrice = roundTick(Math.max(entryPrice + 0.05, baseLtp + optTgtPts));
       resolvedLiveSymbol = liveQuote.fyersSymbol || resolvedLiveSymbol;
       resolvedLiveExpiry = liveQuote.expiryDate || resolvedLiveExpiry;
       if (entryPrice <= rawStopLoss) {
@@ -1848,7 +1980,7 @@ export function createApiApp() {
         exitLegMode,
         status: 'PAPER_PLACED',
         brokerOrderId: `SIM-${Math.floor(100000 + Math.random() * 899999)}`,
-        brokerMessage: isAutoTrade ? `AUTO · ${modeNote}` : modeNote,
+        brokerMessage: `${isAutoTrade ? 'AUTO · ' : ''}${modeNote}${appliedSlippagePct > 0 ? ` · LIMIT +${appliedSlippagePct}% max slip` : ''}`,
         fyersPayload,
       };
       if (isAutoTrade && autoSignalKey) {

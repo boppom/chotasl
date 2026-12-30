@@ -58,6 +58,7 @@ export function TradeTicketSheet({
   const [exitLegMode, setExitLegMode] = useState<'split_50_50' | 'sl_only' | 'full_target'>('split_50_50');
   const [confirmLive, setConfirmLive] = useState(false);
   const [orderType, setOrderType] = useState<'STOP_LIMIT' | 'LIMIT' | 'MARKET'>('STOP_LIMIT');
+  const [slippagePct, setSlippagePct] = useState<number>(0.5);
 
   // Stock (MIS Equity) state
   const [eqQty, setEqQty] = useState<string>('1');
@@ -138,7 +139,8 @@ export function TradeTicketSheet({
     setInstrument(fno ? 'OPTION' : 'EQUITY');
     setExitLegMode('split_50_50');
     setConfirmLive(false);
-    setOrderType(alert.kind === 'ENTRY_TRIGGERED' ? 'MARKET' : 'STOP_LIMIT');
+    setOrderType(alert.kind === 'ENTRY_TRIGGERED' ? 'LIMIT' : 'STOP_LIMIT');
+    setSlippagePct(0.5);
 
     setEqQty(String(Math.max(1, alert.quantity ?? (slDist > 0 ? Math.floor(1000 / slDist) : 1))));
     setEqEntry(baseSpot);
@@ -353,23 +355,36 @@ export function TradeTicketSheet({
       }
     }
 
+    const baseEntryTick = entryTick;
+    const appliedSlipPct = orderType === 'LIMIT' ? slippagePct : 0;
+    const effectiveOrderEntry =
+      orderType === 'LIMIT' && appliedSlipPct > 0
+        ? effectiveSide === 'BUY'
+          ? roundTick(Math.max(baseEntryTick + 0.05, baseEntryTick * (1 + appliedSlipPct / 100)))
+          : roundTick(Math.max(0.05, Math.min(baseEntryTick - 0.05, baseEntryTick * (1 - appliedSlipPct / 100))))
+        : baseEntryTick;
+
     const safeSl =
       Number.isFinite(slTick) && slTick > 0
         ? slTick
         : roundTick(
             effectiveSide === 'BUY'
-              ? Math.max(0.05, entryTick * (isOption ? 0.8 : 0.995))
-              : entryTick * 1.005
+              ? Math.max(0.05, baseEntryTick * (isOption ? 0.8 : 0.995))
+              : baseEntryTick * 1.005
           );
-    const safeDist = Math.abs(entryTick - safeSl);
-    const safeTarget =
+    const safeDist = Math.abs(baseEntryTick - safeSl);
+    const rawSafeTarget =
       Number.isFinite(tgtTick) && tgtTick > 0
         ? tgtTick
         : roundTick(
             effectiveSide === 'BUY'
-              ? entryTick + safeDist * 2
-              : Math.max(0.05, entryTick - safeDist * 2)
+              ? baseEntryTick + safeDist * 2
+              : Math.max(0.05, baseEntryTick - safeDist * 2)
           );
+    const safeTarget =
+      effectiveSide === 'BUY'
+        ? roundTick(Math.max(effectiveOrderEntry + 0.05, rawSafeTarget))
+        : roundTick(Math.max(0.05, Math.min(effectiveOrderEntry - 0.05, rawSafeTarget)));
 
     setSubmitting(true);
     setError(null);
@@ -380,11 +395,12 @@ export function TradeTicketSheet({
         instrument: isOption ? 'OPTION' : 'EQUITY',
         side: effectiveSide,
         orderType,
+        slippagePct: appliedSlipPct,
         mode,
         exitLegMode,
         confirmLive: mode === 'live' ? confirmLive : false,
         qty: effectiveQty,
-        entryPrice: entryTick,
+        entryPrice: effectiveOrderEntry,
         stopLoss: safeSl,
         targetPrice: safeTarget,
       };
@@ -763,10 +779,49 @@ export function TradeTicketSheet({
                       : 'bg-white dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-400'
                   }`}
                 >
-                  {t === 'STOP_LIMIT' ? 'SL-Limit' : t === 'MARKET' ? 'Market' : 'Limit'}
+                  {t === 'STOP_LIMIT' ? 'SL-Limit' : t === 'MARKET' ? 'Market' : 'Limit + Slip'}
                 </button>
               ))}
             </div>
+            {orderType === 'LIMIT' && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+                <div className="flex items-center gap-2">
+                  <label htmlFor="tkt-slippage" className="text-[11px] text-slate-500 dark:text-slate-400">
+                    Max Slippage
+                  </label>
+                  <select
+                    id="tkt-slippage"
+                    value={String(slippagePct)}
+                    onChange={(e) => {
+                      setSlippagePct(Number(e.target.value));
+                      setConfirmLive(false);
+                    }}
+                    className="min-h-[34px] px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-xs font-mono text-slate-900 dark:text-white"
+                  >
+                    <option value="0">0% (exact)</option>
+                    <option value="0.25">+0.25%</option>
+                    <option value="0.5">+0.5%</option>
+                    <option value="1">+1.0%</option>
+                    <option value="1.5">+1.5%</option>
+                    <option value="2">+2.0%</option>
+                  </select>
+                </div>
+                {entryTick > 0 && (
+                  <span className="font-mono text-[11px] text-slate-600 dark:text-slate-300 tabular-nums">
+                    Limit Cap:{' '}
+                    <strong>
+                      ₹
+                      {(slippagePct > 0
+                        ? effectiveSide === 'BUY'
+                          ? roundTick(Math.max(entryTick + 0.05, entryTick * (1 + slippagePct / 100)))
+                          : roundTick(Math.max(0.05, Math.min(entryTick - 0.05, entryTick * (1 - slippagePct / 100))))
+                        : entryTick
+                      ).toFixed(2)}
+                    </strong>
+                  </span>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Quantity / Lots & Price Inputs */}

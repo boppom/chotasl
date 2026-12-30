@@ -315,11 +315,38 @@ export interface BrokerOrderRecord {
   fyersPayload: Record<string, unknown>;
 }
 
+export interface FyersOrderbookItem {
+  id: string;
+  symbol: string;
+  side: 'BUY' | 'SELL';
+  orderType: 'LIMIT' | 'MARKET' | 'SL-M' | 'SL-L' | 'OTHER';
+  status: 'FILLED' | 'PENDING' | 'REJECTED' | 'CANCELLED' | 'TRANSIT' | 'OTHER';
+  statusCode: number;
+  qty: number;
+  filledQty: number;
+  remainingQty: number;
+  tradedPrice: number;
+  limitPrice: number;
+  stopPrice: number;
+  productType: string;
+  orderDateTime: string;
+  message: string;
+  source: string;
+}
+
+export interface FyersOrderbookResponse {
+  ok: boolean;
+  orders: FyersOrderbookItem[];
+  fetchedAtIst: string;
+  error?: string;
+}
+
 export interface AutoTradeConfig {
   mode: 'paper' | 'live';
   lots: number;
   exitLegMode: 'split_50_50' | 'sl_only' | 'full_target';
   orderType: 'MARKET' | 'LIMIT';
+  slippagePct: number;
   maxTradesPerDay: number;
 }
 
