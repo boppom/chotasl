@@ -93,7 +93,7 @@ export function AlertsView({
             ) : (
               <VolumeX className="w-4 h-4" aria-hidden="true" />
             )}
-            {soundEnabled ? 'F&O Voice On' : 'Voice Off'}
+            {soundEnabled ? 'Voice On' : 'Voice Off'}
           </button>
 
           <button

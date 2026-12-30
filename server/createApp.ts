@@ -99,8 +99,8 @@ const sentTelegramAlerts = new Set<string>();
 const recentOrderFingerprints = new Map<string, number>();
 const executedAutoSignalKeys = new Set<string>();
 
-const SERIES_CACHE_MS = 45_000;
-const SCAN_CACHE_MS = 20_000;
+const SERIES_CACHE_MS = 25_000;
+const SCAN_CACHE_MS = 12_000;
 const ORDER_DEDUP_MS = 15_000;
 
 function round2(n: number): number {
@@ -267,13 +267,18 @@ async function mapWithConcurrency<T, R>(
   return results;
 }
 
-async function fetchYahooSession(symbol: string): Promise<RawSessionSeries | null> {
+async function fetchYahooSession(
+  symbol: string,
+  bypassCache = false
+): Promise<RawSessionSeries | null> {
   if (!isAllowedYahooSymbol(symbol)) return null;
 
   const cacheKey = `yf:${symbol}`;
-  const hit = seriesCache.get(cacheKey);
-  if (hit && hit.expiresAt > Date.now()) {
-    return hit.data;
+  if (!bypassCache) {
+    const hit = seriesCache.get(cacheKey);
+    if (hit && hit.expiresAt > Date.now()) {
+      return hit.data;
+    }
   }
 
   const encoded = encodeURIComponent(symbol);
@@ -404,7 +409,8 @@ async function fetchYahooSession(symbol: string): Promise<RawSessionSeries | nul
 
 async function fetchFyersSession(
   symbol: string,
-  accessTokenOverride?: string
+  accessTokenOverride?: string,
+  bypassCache = false
 ): Promise<RawSessionSeries | null> {
   if (!isAllowedYahooSymbol(symbol)) return null;
   const creds = getFyersCredentials();
@@ -412,9 +418,11 @@ async function fetchFyersSession(
   if (!creds.clientId || !activeToken) return null;
 
   const cacheKey = `fy:${symbol}`;
-  const hit = seriesCache.get(cacheKey);
-  if (hit && hit.expiresAt > Date.now()) {
-    return hit.data;
+  if (!bypassCache) {
+    const hit = seriesCache.get(cacheKey);
+    if (hit && hit.expiresAt > Date.now()) {
+      return hit.data;
+    }
   }
 
   const fyersSym = toFyersSymbol(symbol);
@@ -500,13 +508,14 @@ async function fetchFyersSession(
 async function fetchSessionSeries(
   symbol: string,
   provider: 'yfinance' | 'fyers',
-  fyersAccessToken?: string
+  fyersAccessToken?: string,
+  bypassCache = false
 ): Promise<RawSessionSeries | null> {
   if (provider === 'fyers') {
-    const fyersData = await fetchFyersSession(symbol, fyersAccessToken);
+    const fyersData = await fetchFyersSession(symbol, fyersAccessToken, bypassCache);
     if (fyersData) return fyersData;
   }
-  return fetchYahooSession(symbol);
+  return fetchYahooSession(symbol, bypassCache);
 }
 
 function buildAlertsFromSnapshot(
@@ -1158,39 +1167,55 @@ export function createApiApp() {
     res.json(report);
   });
 
-  app.get('/api/options/quote', async (req: Request, res: Response) => {
-    const ticker = String(req.query.ticker ?? '').trim().toUpperCase();
-    const spot = Number(req.query.spot);
-    const strike = Number(req.query.strike);
-    const optType = String(req.query.type ?? 'CE').trim().toUpperCase() === 'PE' ? 'PE' : 'CE';
-    const ivPct = clampNumber(req.query.iv, 30, 8, 120);
+  const parseFyersExpiryDate = (
+    rawDate?: string
+  ): { yearMonth: string; utcMs: number } | null => {
+    if (!rawDate) return null;
+    const s = rawDate.trim();
+    const isoMatch = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    if (isoMatch) {
+      const [, y, m, d] = isoMatch;
+      return { yearMonth: `${y}-${m}`, utcMs: Date.UTC(Number(y), Number(m) - 1, Number(d)) };
+    }
+    const dmyMatch = s.match(/^(\d{2})-(\d{2})-(\d{4})$/);
+    if (dmyMatch) {
+      const [, d, m, y] = dmyMatch;
+      return { yearMonth: `${y}-${m}`, utcMs: Date.UTC(Number(y), Number(m) - 1, Number(d)) };
+    }
+    return null;
+  };
 
-    if (!ALL_ALLOWED_STOCK_SYMBOLS.has(ticker)) {
-      res.status(400).json({ ok: false, error: 'Ticker is not in the permitted NSE stock universe.' });
-      return;
-    }
-    if (getStockSegment(ticker) !== 'FNO') {
-      res.status(400).json({ ok: false, error: 'Options are only available for NSE F&O stocks.' });
-      return;
-    }
-    if (!Number.isFinite(spot) || spot <= 0 || !Number.isFinite(strike) || strike <= 0) {
-      res.status(400).json({ ok: false, error: 'Spot and strike must be positive numbers.' });
-      return;
-    }
-
-    const cleanUnderlying = cleanTickerName(ticker);
+  async function resolveOptionQuoteData(params: {
+    ticker: string;
+    spot: number;
+    strike: number;
+    optType: 'CE' | 'PE';
+    ivPct: number;
+    creds: ReturnType<typeof getFyersCredentials>;
+    accessToken?: string;
+    masterLookup: Awaited<ReturnType<typeof getLiveUnderlyingExpiryMeta>>;
+  }): Promise<{
+    ticker: string;
+    strike: number;
+    optionType: 'CE' | 'PE';
+    fyersSymbol: string;
+    premium: number;
+    delta: number;
+    dteDays: number;
+    expiryDate: string;
+    ivPct: number;
+    source: 'fyers_live' | 'bs_estimate';
+    lotSize: number;
+    tickSize: number;
+    lotSource: 'fyers_master' | 'static_fallback';
+    strikeStep?: number;
+    strikes?: number[];
+    atmStrike?: number;
+  }> {
+    const { ticker, spot, strike, optType, ivPct, creds, accessToken, masterLookup } = params;
     const targetExpiry = getNextMonthlyExpiry();
-    const targetYearMonth = targetExpiry.dateStr.slice(0, 7); // YYYY-MM
+    const targetYearMonth = targetExpiry.dateStr.slice(0, 7);
     const todayIstUtc = getIstTodayUtcMs();
-
-    const masterLookup = await getLiveUnderlyingExpiryMeta(cleanUnderlying, targetYearMonth);
-    if (masterLookup.masterLoaded && !masterLookup.isActiveFnoUnderlying) {
-      res.status(400).json({
-        ok: false,
-        error: `${cleanUnderlying} is not currently active in NSE F&O on Fyers.`,
-      });
-      return;
-    }
     const masterMeta = masterLookup.meta;
     const masterContract = lookupLiveOptionContract(masterMeta, strike, optType);
     const masterChoices = masterMeta ? resolveStrikeChoicesFromMeta(masterMeta, spot) : null;
@@ -1208,27 +1233,7 @@ export function createApiApp() {
       atmStrike: masterChoices?.atm || undefined,
     };
 
-    const parseFyersExpiryDate = (
-      rawDate?: string
-    ): { yearMonth: string; utcMs: number } | null => {
-      if (!rawDate) return null;
-      const s = rawDate.trim();
-      const isoMatch = s.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-      if (isoMatch) {
-        const [, y, m, d] = isoMatch;
-        return { yearMonth: `${y}-${m}`, utcMs: Date.UTC(Number(y), Number(m) - 1, Number(d)) };
-      }
-      const dmyMatch = s.match(/^(\d{2})-(\d{2})-(\d{4})$/);
-      if (dmyMatch) {
-        const [, d, m, y] = dmyMatch;
-        return { yearMonth: `${y}-${m}`, utcMs: Date.UTC(Number(y), Number(m) - 1, Number(d)) };
-      }
-      return null;
-    };
-
-    const creds = getFyersCredentials();
-    const tokenInfo = getActiveFyersToken(req);
-    if (creds.clientId && tokenInfo.accessToken) {
+    if (creds.clientId && accessToken) {
       try {
         const fyersSym = toFyersSymbol(ticker);
         const fetchChain = async (expiryTimestamp?: string) => {
@@ -1237,7 +1242,7 @@ export function createApiApp() {
           url.searchParams.set('strikecount', '5');
           if (expiryTimestamp) url.searchParams.set('timestamp', expiryTimestamp);
           const fResp = await fyersFetch(url.toString(), {
-            headers: { Authorization: `${creds.clientId}:${tokenInfo.accessToken}` },
+            headers: { Authorization: `${creds.clientId}:${accessToken}` },
             signal: AbortSignal.timeout(8000),
           });
           if (!fResp.ok) return null;
@@ -1275,7 +1280,6 @@ export function createApiApp() {
         const matchedTsRaw = matchedExpiry?.expiry ?? matchedExpiry?.timestamp;
         const matchedTs = matchedTsRaw != null ? String(matchedTsRaw).trim() : '';
 
-        // Roll over to next-month Fyers option chain when < 6 trading days remain (0–5, expiry day = 0)
         let activeExpiryYm = nearestYm;
         if (matchedExpiry && shouldRollFromNearest && matchedTs) {
           const nextJson = await fetchChain(matchedTs);
@@ -1298,8 +1302,7 @@ export function createApiApp() {
         if (hit) {
           const est = estimateBlackScholesOption(spot, strike, optType, ivPct / 100);
           const matchedSymbol = String(hit.symbol ?? '').trim().toUpperCase();
-          res.json({
-            ok: true,
+          return {
             ticker,
             strike,
             optionType: optType,
@@ -1314,8 +1317,7 @@ export function createApiApp() {
             ivPct: est.ivPct,
             source: 'fyers_live',
             ...masterExtraFields,
-          });
-          return;
+          };
         }
       } catch {
         // Fall through to Black-Scholes estimate for the target monthly expiry
@@ -1323,8 +1325,7 @@ export function createApiApp() {
     }
 
     const est = estimateBlackScholesOption(spot, strike, optType, ivPct / 100);
-    res.json({
-      ok: true,
+    return {
       ticker,
       strike,
       optionType: optType,
@@ -1332,7 +1333,53 @@ export function createApiApp() {
       ...est,
       expiryDate: masterMeta?.expiryDate ?? est.expiryDate,
       ...masterExtraFields,
+    };
+  }
+
+  app.get('/api/options/quote', async (req: Request, res: Response) => {
+    const ticker = String(req.query.ticker ?? '').trim().toUpperCase();
+    const spot = Number(req.query.spot);
+    const strike = Number(req.query.strike);
+    const optType = String(req.query.type ?? 'CE').trim().toUpperCase() === 'PE' ? 'PE' : 'CE';
+    const ivPct = clampNumber(req.query.iv, 30, 8, 120);
+
+    if (!ALL_ALLOWED_STOCK_SYMBOLS.has(ticker)) {
+      res.status(400).json({ ok: false, error: 'Ticker is not in the permitted NSE stock universe.' });
+      return;
+    }
+    if (getStockSegment(ticker) !== 'FNO') {
+      res.status(400).json({ ok: false, error: 'Options are only available for NSE F&O stocks.' });
+      return;
+    }
+    if (!Number.isFinite(spot) || spot <= 0 || !Number.isFinite(strike) || strike <= 0) {
+      res.status(400).json({ ok: false, error: 'Spot and strike must be positive numbers.' });
+      return;
+    }
+
+    const cleanUnderlying = cleanTickerName(ticker);
+    const targetYearMonth = getNextMonthlyExpiry().dateStr.slice(0, 7);
+    const masterLookup = await getLiveUnderlyingExpiryMeta(cleanUnderlying, targetYearMonth);
+    if (masterLookup.masterLoaded && !masterLookup.isActiveFnoUnderlying) {
+      res.status(400).json({
+        ok: false,
+        error: `${cleanUnderlying} is not currently active in NSE F&O on Fyers.`,
+      });
+      return;
+    }
+
+    const creds = getFyersCredentials();
+    const tokenInfo = getActiveFyersToken(req);
+    const quote = await resolveOptionQuoteData({
+      ticker,
+      spot,
+      strike,
+      optType,
+      ivPct,
+      creds,
+      accessToken: tokenInfo.accessToken,
+      masterLookup,
     });
+    res.json({ ok: true, ...quote });
   });
 
   app.post('/api/fyers/order', async (req: Request, res: Response) => {
@@ -1360,10 +1407,14 @@ export function createApiApp() {
     const exitLegRaw = String(body.exitLegMode ?? 'split_50_50').trim().toLowerCase();
     const exitLegMode: 'full_target' | 'split_50_50' | 'sl_only' =
       exitLegRaw === 'full_target' || exitLegRaw === 'sl_only' ? exitLegRaw : 'split_50_50';
-    const qty = Math.round(Number(body.qty));
-    const entryPrice = Number(body.entryPrice);
-    const rawStopLoss = Number(body.stopLoss);
-    const rawTargetPrice = Number(body.targetPrice);
+    const useLiveQuote = body.useLiveQuote === true && isOption;
+    const spotRaw = Number(body.spot);
+    const stockSlDistRaw = Number(body.stockSlDist);
+    const stockTgtDistRaw = Number(body.stockTgtDist);
+    let qty = Math.round(Number(body.qty));
+    let entryPrice = Number(body.entryPrice);
+    let rawStopLoss = Number(body.stopLoss);
+    let rawTargetPrice = Number(body.targetPrice);
 
     if (!ALL_ALLOWED_STOCK_SYMBOLS.has(ticker)) {
       res.status(400).json({ ok: false, error: 'Ticker is not in the permitted NSE stock universe.' });
@@ -1414,14 +1465,29 @@ export function createApiApp() {
       res.status(400).json({ ok: false, error: 'Invalid order type.' });
       return;
     }
-    const maxAllowedQty = isOption ? 250_000 : 50_000;
-    if (!Number.isInteger(qty) || qty < 1 || qty > maxAllowedQty) {
-      res.status(400).json({ ok: false, error: 'Quantity must be a positive integer within allowed limits.' });
-      return;
-    }
-    if (!Number.isFinite(entryPrice) || entryPrice <= 0) {
-      res.status(400).json({ ok: false, error: 'Entry price must be a positive number.' });
-      return;
+
+    const credsPre = getFyersCredentials();
+    const tokenPre = getActiveFyersToken(req);
+    if (requestedMode === 'live') {
+      if (body.confirmLive !== true) {
+        res.status(400).json({
+          ok: false,
+          error: 'Explicit live order confirmation is required before routing to Fyers.',
+        });
+        return;
+      }
+      if (tokenPre.source === 'oauth' && !isAllowedRequestOrigin(req.headers.origin)) {
+        res.status(403).json({ ok: false, error: 'Forbidden origin for live broker order.' });
+        return;
+      }
+      if (!credsPre.clientId || !tokenPre.accessToken) {
+        res.status(400).json({
+          ok: false,
+          error:
+            'Fyers is not connected yet. Click Fyers Connect in the top-right header first.',
+        });
+        return;
+      }
     }
 
     const resolvedExpiry = isOption ? getNextMonthlyExpiry() : null;
@@ -1436,6 +1502,66 @@ export function createApiApp() {
         ok: false,
         error: `${cleanTickerName(ticker)} is not currently active in NSE F&O on Fyers.`,
       });
+      return;
+    }
+
+    let resolvedLiveSymbol = requestedOptionSymbol;
+    let resolvedLiveExpiry = expiryDateRaw;
+    if (useLiveQuote && orderMasterLookup) {
+      if (!Number.isFinite(spotRaw) || spotRaw <= 0) {
+        res.status(400).json({ ok: false, error: 'Valid spot price is required for live quote order.' });
+        return;
+      }
+      const requestedLots = Math.max(1, Math.min(50, Math.round(Number(body.lots) || 1)));
+      const liveQuote = await resolveOptionQuoteData({
+        ticker,
+        spot: spotRaw,
+        strike,
+        optType: optionType!,
+        ivPct: 30,
+        creds: credsPre,
+        accessToken: tokenPre.accessToken,
+        masterLookup: orderMasterLookup,
+      });
+      if (requestedMode === 'live' && liveQuote.source !== 'fyers_live') {
+        res.status(503).json({
+          ok: false,
+          error: 'Real-time Fyers option LTP unavailable (refusing Black-Scholes estimate for live order).',
+        });
+        return;
+      }
+      const liveLot = liveQuote.lotSize > 0 ? liveQuote.lotSize : getEstimatedLotSize(ticker, spotRaw);
+      qty = requestedLots * liveLot;
+      entryPrice = roundTick(Math.max(0.05, Number(liveQuote.premium) || 0.05));
+      const absDelta = Math.max(0.15, Math.min(0.95, Math.abs(Number(liveQuote.delta) || 0.5)));
+      const slDist =
+        Number.isFinite(stockSlDistRaw) && stockSlDistRaw > 0 ? stockSlDistRaw : spotRaw * 0.005;
+      const tgtDist =
+        Number.isFinite(stockTgtDistRaw) && stockTgtDistRaw > 0 ? stockTgtDistRaw : slDist * 2;
+      const optSlPts = roundTick(
+        Math.min(Math.max(0.05, entryPrice - 0.05), Math.max(0.05, slDist * absDelta))
+      );
+      const optTgtPts = roundTick(Math.max(0.05, tgtDist * absDelta));
+      rawStopLoss = roundTick(Math.max(0.05, entryPrice - optSlPts));
+      rawTargetPrice = roundTick(entryPrice + optTgtPts);
+      resolvedLiveSymbol = liveQuote.fyersSymbol || resolvedLiveSymbol;
+      resolvedLiveExpiry = liveQuote.expiryDate || resolvedLiveExpiry;
+      if (entryPrice <= rawStopLoss) {
+        res.status(400).json({
+          ok: false,
+          error: `Option premium too low (₹${entryPrice.toFixed(2)}) to attach valid SL.`,
+        });
+        return;
+      }
+    }
+
+    const maxAllowedQty = isOption ? 250_000 : 50_000;
+    if (!Number.isInteger(qty) || qty < 1 || qty > maxAllowedQty) {
+      res.status(400).json({ ok: false, error: 'Quantity must be a positive integer within allowed limits.' });
+      return;
+    }
+    if (!Number.isFinite(entryPrice) || entryPrice <= 0) {
+      res.status(400).json({ ok: false, error: 'Entry price must be a positive number.' });
       return;
     }
 
@@ -1590,12 +1716,12 @@ export function createApiApp() {
     const fyersOptionPattern = /^NSE:[A-Z0-9&-]+\d{2}[A-Z]{3}\d+(?:\.\d+)?(CE|PE)$/;
     const fyersSymbol = isOption
       ? orderMasterContract?.symbol ||
-        (requestedOptionSymbol && fyersOptionPattern.test(requestedOptionSymbol)
-          ? requestedOptionSymbol
+        (resolvedLiveSymbol && fyersOptionPattern.test(resolvedLiveSymbol)
+          ? resolvedLiveSymbol
           : formatFyersOptionSymbol(ticker, strike, optionType!))
       : toFyersSymbol(ticker);
     const expiryDate = isOption
-      ? orderMasterMeta?.expiryDate || expiryDateRaw || resolvedExpiry?.dateStr
+      ? orderMasterMeta?.expiryDate || resolvedLiveExpiry || resolvedExpiry?.dateStr
       : undefined;
     const contractLabel = isOption
       ? contractLabelRaw || formatOptionCopyText(ticker, strike, optionType!)
@@ -1860,10 +1986,10 @@ export function createApiApp() {
     // Step 1a: Fetch all 11 NSE Sectoral Indices
     const sectorResults = await mapWithConcurrency(
       SECTOR_DEFINITIONS,
-      6,
+      8,
       async (def) => ({
         def,
-        data: await fetchSessionSeries(def.yahooSymbol, providerUsed, tokenInfo.accessToken),
+        data: await fetchSessionSeries(def.yahooSymbol, providerUsed, tokenInfo.accessToken, force),
       })
     );
 
@@ -1880,8 +2006,8 @@ export function createApiApp() {
     // Step 1b: Fetch Nifty 50 breadth subset at 09:25 IST & live current close
     const breadthResults = await mapWithConcurrency(
       NIFTY_50_BREADTH_SYMBOLS,
-      8,
-      async (sym) => fetchSessionSeries(sym, providerUsed, tokenInfo.accessToken)
+      10,
+      async (sym) => fetchSessionSeries(sym, providerUsed, tokenInfo.accessToken, force)
     );
     let advances0925 = 0;
     let declines0925 = 0;
@@ -2055,8 +2181,8 @@ export function createApiApp() {
     const targetSymbols = Array.from(symbolMeta.keys());
     const stockSeriesRaw = await mapWithConcurrency(
       targetSymbols,
-      5,
-      async (sym) => fetchSessionSeries(sym, providerUsed, tokenInfo.accessToken)
+      8,
+      async (sym) => fetchSessionSeries(sym, providerUsed, tokenInfo.accessToken, force)
     );
     const validStocks = stockSeriesRaw.filter((s): s is RawSessionSeries => s !== null);
 

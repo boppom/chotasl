@@ -53,6 +53,8 @@ export function playAlertChime(type: AlertChimeType): void {
   }
 }
 
+let pendingSpeakTimer: number | null = null;
+
 export function speakAlert(text: string, options?: { cancelPending?: boolean }): void {
   if (
     typeof window === 'undefined' ||
@@ -65,24 +67,44 @@ export function speakAlert(text: string, options?: { cancelPending?: boolean }):
   if (!cleaned) return;
   try {
     const synth = window.speechSynthesis;
-    if (options?.cancelPending !== false) {
+    const shouldCancel = options?.cancelPending !== false;
+
+    const doSpeak = () => {
+      try {
+        const utterance = new SpeechSynthesisUtterance(cleaned);
+        utterance.lang = 'en-IN';
+        utterance.rate = 1.0;
+        utterance.pitch = 1.0;
+        utterance.volume = 1.0;
+        const voices = synth.getVoices();
+        const preferred =
+          voices.find((v) => v.lang.toLowerCase() === 'en-in') ||
+          voices.find((v) => v.lang.toLowerCase().startsWith('en-')) ||
+          null;
+        if (preferred) {
+          utterance.voice = preferred;
+        }
+        synth.resume();
+        synth.speak(utterance);
+      } catch {
+        // Restricted iframe or browser speech engine error; ignore silently
+      }
+    };
+
+    if (shouldCancel) {
+      if (pendingSpeakTimer !== null) {
+        window.clearTimeout(pendingSpeakTimer);
+        pendingSpeakTimer = null;
+      }
       synth.cancel();
+      // Chromium can silently drop an utterance spoken synchronously right after cancel()
+      pendingSpeakTimer = window.setTimeout(() => {
+        pendingSpeakTimer = null;
+        doSpeak();
+      }, 60);
+    } else {
+      doSpeak();
     }
-    const utterance = new SpeechSynthesisUtterance(cleaned);
-    utterance.lang = 'en-IN';
-    utterance.rate = 1.0;
-    utterance.pitch = 1.0;
-    utterance.volume = 1.0;
-    const voices = synth.getVoices();
-    const preferred =
-      voices.find((v) => v.lang.toLowerCase() === 'en-in') ||
-      voices.find((v) => v.lang.toLowerCase().startsWith('en-')) ||
-      null;
-    if (preferred) {
-      utterance.voice = preferred;
-    }
-    synth.resume();
-    synth.speak(utterance);
   } catch {
     // Restricted iframe or browser speech engine error; ignore silently
   }

@@ -2,11 +2,9 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   cleanTickerName,
   computeAtmStrike,
-  formatFyersOptionSymbol,
   formatOptionCopyText,
 } from '../lib/atmStrike';
 import { getStockSegment } from '../lib/nseUniverse';
-import { getEstimatedLotSize, getNextMonthlyExpiry } from '../lib/optionPricing';
 import {
   AutoTradeConfig,
   AutoTradeLogEntry,
@@ -27,10 +25,6 @@ const DEFAULT_AUTO_CONFIG: AutoTradeConfig = {
   orderType: 'MARKET',
   maxTradesPerDay: 5,
 };
-
-function roundTick(n: number): number {
-  return Number((Math.round(n * 20) / 20).toFixed(2));
-}
 
 function nowIstHm(): string {
   return new Intl.DateTimeFormat('en-GB', {
@@ -341,89 +335,9 @@ export function useAutoTrader({
               ? Math.abs(alert.targetPrice - spot)
               : stockSlDist * 2;
 
-          // Fetch live Fyers option LTP + exact master lot size/symbol
-          let quote: {
-            ok?: boolean;
-            premium?: number;
-            delta?: number;
-            expiryDate?: string;
-            fyersSymbol?: string;
-            lotSize?: number;
-            source?: 'fyers_live' | 'bs_estimate';
-            error?: string;
-          } | null = null;
-          try {
-            const qParams = new URLSearchParams({
-              ticker: alert.ticker,
-              spot: String(spot),
-              strike: String(strike),
-              type: optType,
-            });
-            const qResp = await fetch(`/api/options/quote?${qParams.toString()}`, {
-              credentials: 'include',
-            });
-            quote = await qResp.json();
-            if (!qResp.ok || !quote?.ok) {
-              appendLog({
-                ticker: alert.ticker,
-                contractLabel: formatOptionCopyText(alert.ticker, strike, optType),
-                mode: config.mode,
-                status: 'SKIPPED',
-                message: quote?.error || 'Skipped: option quote rejected by server.',
-              });
-              continue;
-            }
-          } catch {
-            appendLog({
-              ticker: alert.ticker,
-              contractLabel: formatOptionCopyText(alert.ticker, strike, optType),
-              mode: config.mode,
-              status: 'ERROR',
-              message: 'Skipped: failed to fetch option quote from server.',
-            });
-            continue;
-          }
-
-          if (config.mode === 'live' && quote.source !== 'fyers_live') {
-            appendLog({
-              ticker: alert.ticker,
-              contractLabel: formatOptionCopyText(alert.ticker, strike, optType),
-              mode: 'live',
-              status: 'SKIPPED',
-              message: 'Skipped live order: real-time Fyers option LTP unavailable (refusing BS estimate).',
-            });
-            continue;
-          }
-
-          const lotSize =
-            quote.lotSize && quote.lotSize > 0
-              ? quote.lotSize
-              : getEstimatedLotSize(alert.ticker, spot);
-          const qty = config.lots * lotSize;
-          const entryTick = roundTick(Math.max(0.05, Number(quote.premium) || 0.05));
-          const absDelta = Math.max(0.15, Math.min(0.95, Math.abs(Number(quote.delta) || 0.5)));
-          const slPts = roundTick(
-            Math.min(Math.max(0.05, entryTick - 0.05), Math.max(0.05, stockSlDist * absDelta))
-          );
-          const tgtPts = roundTick(Math.max(0.05, stockTgtDist * absDelta));
-          const optSl = roundTick(Math.max(0.05, entryTick - slPts));
-          const optTarget = roundTick(entryTick + tgtPts);
           const contractLabel = formatOptionCopyText(alert.ticker, strike, optType);
-          const fyersSymbol =
-            quote.fyersSymbol || formatFyersOptionSymbol(alert.ticker, strike, optType);
-          const expiryDate = quote.expiryDate || getNextMonthlyExpiry().dateStr;
 
-          if (entryTick <= optSl) {
-            appendLog({
-              ticker: alert.ticker,
-              contractLabel,
-              mode: config.mode,
-              status: 'SKIPPED',
-              message: `Skipped: premium too low (₹${entryTick.toFixed(2)}) to attach valid SL.`,
-            });
-            continue;
-          }
-
+          // Single server round-trip: backend fetches fresh Fyers option LTP + exact master lot size/symbol and pushes order immediately
           try {
             const resp = await fetch('/api/fyers/order', {
               method: 'POST',
@@ -434,10 +348,7 @@ export function useAutoTrader({
                 instrument: 'OPTION',
                 optionType: optType,
                 strike,
-                expiryDate,
                 contractLabel,
-                fyersSymbol,
-                lotSize,
                 lots: config.lots,
                 side: 'BUY',
                 orderType: config.orderType,
@@ -445,11 +356,11 @@ export function useAutoTrader({
                 exitLegMode: config.exitLegMode,
                 confirmLive: config.mode === 'live' && liveConfirmed,
                 autoTrade: true,
+                useLiveQuote: true,
+                spot,
+                stockSlDist,
+                stockTgtDist,
                 signalKey: key,
-                qty,
-                entryPrice: entryTick,
-                stopLoss: optSl,
-                targetPrice: optTarget,
               }),
             });
             const json = (await resp.json()) as {
@@ -466,11 +377,11 @@ export function useAutoTrader({
                 ticker: alert.ticker,
                 contractLabel,
                 mode: config.mode,
-                status: 'ERROR',
+                status: resp.status === 503 ? 'SKIPPED' : 'ERROR',
                 message: errText,
               });
               // Auto-pause live trading immediately on broker failure to prevent cascading errors
-              if (config.mode === 'live') {
+              if (config.mode === 'live' && resp.status !== 503) {
                 setIsPlaying(false);
                 setStatusError(`Auto-paused after live rejection: ${errText}`);
                 onNotify?.('Auto-Trade Paused', `${contractLabel}: ${errText}`);
@@ -482,15 +393,19 @@ export function useAutoTrader({
             tradesTodayCountRef.current += 1;
             setTradesToday(tradesTodayCountRef.current);
             persistHandled();
-            const msg = `${config.mode === 'live' ? 'LIVE' : 'PAPER'} BUY ${config.lots}L (${qty}) @ ₹${entryTick.toFixed(2)} · SL ₹${optSl.toFixed(2)} · Tgt ₹${optTarget.toFixed(2)}`;
+            const o = json.order;
+            const msg = `${config.mode === 'live' ? 'LIVE' : 'PAPER'} BUY ${o.lots ?? config.lots}L (${o.qty}) @ ₹${o.entryPrice.toFixed(2)} · SL ₹${o.stopLoss.toFixed(2)} · Tgt ₹${o.targetPrice.toFixed(2)}`;
             appendLog({
               ticker: alert.ticker,
-              contractLabel,
+              contractLabel: o.contractLabel || contractLabel,
               mode: config.mode,
               status: 'PLACED',
               message: msg,
             });
-            onNotify?.(`Auto F&O ${config.mode === 'live' ? 'Live' : 'Paper'} Order`, `${contractLabel} · ${msg}`);
+            onNotify?.(
+              `Auto F&O ${config.mode === 'live' ? 'Live' : 'Paper'} Order`,
+              `${o.contractLabel || contractLabel} · ${msg}`
+            );
           } catch {
             appendLog({
               ticker: alert.ticker,

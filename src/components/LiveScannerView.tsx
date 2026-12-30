@@ -40,6 +40,8 @@ interface LiveScannerViewProps {
   error: string | null;
   autoPoll: boolean;
   onToggleAutoPoll: () => void;
+  pollCadence: '30s' | '60s' | '5m';
+  onCyclePollCadence: () => void;
   countdownSec: number;
   soundEnabled: boolean;
   onToggleSound: () => void;
@@ -93,6 +95,8 @@ export function LiveScannerView({
   error,
   autoPoll,
   onToggleAutoPoll,
+  pollCadence,
+  onCyclePollCadence,
   countdownSec,
   soundEnabled,
   onToggleSound,
@@ -646,9 +650,19 @@ export function LiveScannerView({
 
           <button
             type="button"
+            onClick={onCyclePollCadence}
+            aria-label={`Scan interval: ${pollCadence === '5m' ? '5 minute candle close' : pollCadence}. Click to change`}
+            title="Click to cycle scan speed: 30s, 60s, or 5m candle close"
+            className="min-h-[40px] px-2.5 text-xs font-mono font-semibold rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+          >
+            {pollCadence === '5m' ? '5m close' : `${pollCadence} poll`}
+          </button>
+
+          <button
+            type="button"
             onClick={onToggleSound}
-            aria-label={soundEnabled ? 'Mute F&O entry voice alerts' : 'Enable F&O entry voice alerts'}
-            title={soundEnabled ? 'F&O live entry voice alerts on' : 'F&O live entry voice alerts muted'}
+            aria-label={soundEnabled ? 'Mute voice alerts' : 'Enable voice alerts'}
+            title={soundEnabled ? 'Voice alerts on (F&O live entries & Live A/D shifts)' : 'Voice alerts muted'}
             className="min-h-[40px] min-w-[40px] inline-flex items-center justify-center rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300"
           >
             {soundEnabled ? (

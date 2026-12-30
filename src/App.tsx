@@ -36,12 +36,47 @@ import {
   DEFAULT_CONFIG,
   FyersStatusResponse,
   LiveScanResponse,
+  MarketBias,
   StrategyConfig,
   TradeAlert,
 } from './types/strategy';
 
 const STORAGE_CONFIG_KEY = 'nse_screener_config_v1';
 const STORAGE_THEME_KEY = 'nse_screener_theme_v1';
+const STORAGE_SESSION_ALERTS_KEY = 'nse_session_alerts_v1';
+const STORAGE_POLL_CADENCE_KEY = 'nse_poll_cadence_v1';
+
+type PollCadence = '30s' | '60s' | '5m';
+
+function getNextPollDelaySec(cadence: PollCadence, bufferSec = 4): number {
+  if (cadence === '30s') return 30;
+  if (cadence === '60s') return 60;
+  return getSecondsToNext5mCandle(bufferSec);
+}
+
+const ALERT_SORT_PRIO: Record<TradeAlert['kind'], number> = {
+  ENTRY_TRIGGERED: 0,
+  LOWEST_VOL_SIGNAL: 1,
+  ORDER_TRAILED: 2,
+  TARGET_1_2_BOOKED: 3,
+  SL_HIT: 4,
+  LOCKED_MAX_SL: 5,
+  EXIT_EMA10: 6,
+  EXIT_TIME: 7,
+};
+
+function mergeSessionAlerts(existing: TradeAlert[], incoming: TradeAlert[]): TradeAlert[] {
+  const byId = new Map<string, TradeAlert>();
+  for (const a of existing) byId.set(a.id, a);
+  for (const a of incoming) byId.set(a.id, a);
+  return Array.from(byId.values())
+    .sort((a, b) => {
+      const tCmp = b.time.localeCompare(a.time);
+      if (tCmp !== 0) return tCmp;
+      return ALERT_SORT_PRIO[a.kind] - ALERT_SORT_PRIO[b.kind];
+    })
+    .slice(0, 250);
+}
 
 function getSecondsToNext5mCandle(bufferSec = 4): number {
   const now = new Date();
@@ -80,10 +115,36 @@ export default function App() {
   const [sectorOverride, setSectorOverride] = useState<string>('');
   const [biasMode, setBiasMode] = useState<BiasMode>('live');
   const [autoPoll, setAutoPoll] = useState<boolean>(true);
-  const [countdownSec, setCountdownSec] = useState<number>(() => getSecondsToNext5mCandle(4));
+  const [pollCadence, setPollCadence] = useState<PollCadence>(() => {
+    try {
+      const saved = localStorage.getItem(STORAGE_POLL_CADENCE_KEY);
+      if (saved === '30s' || saved === '60s' || saved === '5m') return saved;
+    } catch {
+      // Ignore storage restrictions
+    }
+    return '60s';
+  });
+  const [countdownSec, setCountdownSec] = useState<number>(() => getNextPollDelaySec('60s', 4));
   const [soundEnabled, setSoundEnabled] = useState<boolean>(true);
   const [toastAlert, setToastAlert] = useState<TradeAlert | null>(null);
   const [unreadCount, setUnreadCount] = useState<number>(0);
+  const [sessionAlerts, setSessionAlerts] = useState<{
+    sessionDate: string;
+    alerts: TradeAlert[];
+  }>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_SESSION_ALERTS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { sessionDate?: string; alerts?: TradeAlert[] };
+        if (parsed.sessionDate && Array.isArray(parsed.alerts)) {
+          return { sessionDate: parsed.sessionDate, alerts: parsed.alerts };
+        }
+      }
+    } catch {
+      // Ignore storage restrictions
+    }
+    return { sessionDate: '', alerts: [] };
+  });
 
   const [orders, setOrders] = useState<BrokerOrderRecord[]>([]);
   const [fyersStatus, setFyersStatus] = useState<FyersStatusResponse | null>(null);
@@ -93,6 +154,14 @@ export default function App() {
 
   const seenAlertIdsRef = useRef<Set<string>>(new Set());
   const firstScanDoneRef = useRef<boolean>(false);
+  const lastLiveBiasRef = useRef<{ sessionDate: string; bias: MarketBias } | null>(null);
+
+  useEffect(() => {
+    // Re-baseline silently when switching bias modes so mode toggles do not trigger a false flip alert
+    if (biasMode !== 'live') {
+      lastLiveBiasRef.current = null;
+    }
+  }, [biasMode]);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -176,9 +245,47 @@ export default function App() {
         }
 
         setLiveScan(json);
-        setCountdownSec(getSecondsToNext5mCandle(config.pollBufferSec));
+        setCountdownSec(getNextPollDelaySec(pollCadence, config.pollBufferSec));
 
         const incoming = json.alerts ?? [];
+        setSessionAlerts((prev) => {
+          const base = prev.sessionDate === json.sessionDate ? prev.alerts : [];
+          const merged = mergeSessionAlerts(base, incoming);
+          try {
+            localStorage.setItem(
+              STORAGE_SESSION_ALERTS_KEY,
+              JSON.stringify({ sessionDate: json.sessionDate, alerts: merged })
+            );
+          } catch {
+            // Ignore storage restrictions
+          }
+          return { sessionDate: json.sessionDate, alerts: merged };
+        });
+
+        const speechParts: string[] = [];
+        let chimeToPlay: 'entry' | 'signal' | null = null;
+
+        // Voice alert whenever Active Trade Side (Live A/D) changes during the session
+        if (biasMode === 'live') {
+          const currentLiveBias: MarketBias = json.bias;
+          const prevLiveBias = lastLiveBiasRef.current;
+          if (!prevLiveBias || prevLiveBias.sessionDate !== json.sessionDate) {
+            lastLiveBiasRef.current = { sessionDate: json.sessionDate, bias: currentLiveBias };
+          } else if (prevLiveBias.bias !== currentLiveBias) {
+            lastLiveBiasRef.current = { sessionDate: json.sessionDate, bias: currentLiveBias };
+            const adv = json.breadth?.advancesLive ?? json.niftyAdvances;
+            const dec = json.breadth?.declinesLive ?? json.niftyDeclines;
+            const sideWord = currentLiveBias === 'LONG' ? 'LONG Call' : 'SHORT Put';
+            const breadthNote = adv > 0 || dec > 0 ? ` Advances ${adv}, Declines ${dec}.` : '';
+            speechParts.push(`Active trade side changed to ${sideWord}.${breadthNote}`);
+            chimeToPlay = 'signal';
+            showBrowserNotification(
+              `Active Trade Side: ${currentLiveBias} · ${currentLiveBias === 'LONG' ? 'CE' : 'PE'}`,
+              `Live A/D shifted from ${prevLiveBias.bias} to ${currentLiveBias} (${adv}↑ / ${dec}↓).`
+            );
+          }
+        }
+
         if (!firstScanDoneRef.current) {
           incoming.forEach((a) => seenAlertIdsRef.current.add(a.id));
           firstScanDoneRef.current = true;
@@ -198,28 +305,32 @@ export default function App() {
             setToastAlert(top);
             setUnreadCount((c) => c + fresh.length);
             if (freshFnoEntries.length > 0) {
-              if (soundEnabled) {
-                playAlertChime('entry');
-                const toSpeak = freshFnoEntries.slice(0, 2).map((entry) => {
-                  const tickerSpoken = cleanTickerName(entry.ticker).replace(/-/g, ' ');
-                  const optWord = entry.side === 'SELL' ? 'Put' : 'Call';
-                  const triggerPrice = entry.triggerPrice ?? 0;
-                  const strike =
-                    triggerPrice > 0 ? computeAtmStrike(entry.ticker, triggerPrice) : 0;
-                  return strike > 0
+              chimeToPlay = 'entry';
+              freshFnoEntries.slice(0, 2).forEach((entry) => {
+                const tickerSpoken = cleanTickerName(entry.ticker).replace(/-/g, ' ');
+                const optWord = entry.side === 'SELL' ? 'Put' : 'Call';
+                const triggerPrice = entry.triggerPrice ?? 0;
+                const strike =
+                  triggerPrice > 0 ? computeAtmStrike(entry.ticker, triggerPrice) : 0;
+                speechParts.push(
+                  strike > 0
                     ? `Live F and O entry. Buy ${tickerSpoken} ${formatStrikeLabel(strike)} ${optWord}.`
-                    : `Live F and O entry. Buy ${tickerSpoken} ${optWord}.`;
-                });
-                if (freshFnoEntries.length > 2) {
-                  const extra = freshFnoEntries.length - 2;
-                  toSpeak.push(`Plus ${extra} more F and O ${extra === 1 ? 'entry' : 'entries'}.`);
-                }
-                speakAlert(toSpeak.join(' '), { cancelPending: true });
+                    : `Live F and O entry. Buy ${tickerSpoken} ${optWord}.`
+                );
+              });
+              if (freshFnoEntries.length > 2) {
+                const extra = freshFnoEntries.length - 2;
+                speechParts.push(`Plus ${extra} more F and O ${extra === 1 ? 'entry' : 'entries'}.`);
               }
               const fnoTop = freshFnoEntries[0];
               showBrowserNotification(fnoTop.title, fnoTop.message);
             }
           }
+        }
+
+        if (soundEnabled && speechParts.length > 0) {
+          if (chimeToPlay) playAlertChime(chimeToPlay);
+          speakAlert(speechParts.join(' '), { cancelPending: true });
         }
       } catch {
         setScanError('Could not reach scanner backend (/api/live/scan).');
@@ -239,6 +350,7 @@ export default function App() {
       sectorOverride,
       biasMode,
       soundEnabled,
+      pollCadence,
     ]
   );
 
@@ -288,18 +400,27 @@ export default function App() {
   });
 
   useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_POLL_CADENCE_KEY, pollCadence);
+    } catch {
+      // Ignore storage restrictions
+    }
+    setCountdownSec(getNextPollDelaySec(pollCadence, config.pollBufferSec));
+  }, [pollCadence, config.pollBufferSec]);
+
+  useEffect(() => {
     if (!autoPoll) return;
     const interval = window.setInterval(() => {
       setCountdownSec((prev) => {
         if (prev <= 1) {
-          void runLiveScan(true);
-          return getSecondsToNext5mCandle(config.pollBufferSec);
+          void runLiveScan(pollCadence === '5m');
+          return getNextPollDelaySec(pollCadence, config.pollBufferSec);
         }
         return prev - 1;
       });
     }, 1000);
     return () => window.clearInterval(interval);
-  }, [autoPoll, runLiveScan, config.pollBufferSec]);
+  }, [autoPoll, runLiveScan, pollCadence, config.pollBufferSec]);
 
   const replayAlerts: TradeAlert[] = useMemo(() => {
     const scenario =
@@ -387,7 +508,13 @@ export default function App() {
     return items.sort((a, b) => b.time.localeCompare(a.time));
   }, [selectedScenarioId, config, candleIndex]);
 
-  const effectiveAlerts = liveScan ? liveScan.alerts : replayAlerts;
+  const effectiveAlerts = useMemo(() => {
+    if (!liveScan) return replayAlerts;
+    if (sessionAlerts.sessionDate === liveScan.sessionDate && sessionAlerts.alerts.length > 0) {
+      return sessionAlerts.alerts;
+    }
+    return liveScan.alerts;
+  }, [liveScan, replayAlerts, sessionAlerts]);
   const alertSourceLabel = liveScan
     ? `${liveScan.providerUsed} · ${liveScan.sessionDate}`
     : 'Replay Sample Fixture';
@@ -486,6 +613,10 @@ export default function App() {
             error={scanError}
             autoPoll={autoPoll}
             onToggleAutoPoll={() => setAutoPoll((v) => !v)}
+            pollCadence={pollCadence}
+            onCyclePollCadence={() =>
+              setPollCadence((c) => (c === '30s' ? '60s' : c === '60s' ? '5m' : '30s'))
+            }
             countdownSec={countdownSec}
             soundEnabled={soundEnabled}
             onToggleSound={() => setSoundEnabled((v) => !v)}
