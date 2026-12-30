@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { AlertTriangle, Check, Copy, RefreshCw, Send, ShieldCheck, X } from 'lucide-react';
 import {
   cleanTickerName,
@@ -35,6 +35,13 @@ interface OptionQuoteState {
   expiryDate: string;
   fyersSymbol: string;
   source: 'fyers_live' | 'bs_estimate';
+  feed?: 'fyers_quotes' | 'options_chain' | 'bs_estimate';
+  bid?: number;
+  ask?: number;
+  spread?: number;
+  ageSec?: number | null;
+  isFresh?: boolean;
+  staleReason?: string;
   lotSize?: number;
   tickSize?: number;
   lotSource?: 'fyers_master' | 'static_fallback';
@@ -76,6 +83,7 @@ export function TradeTicketSheet({
   const [optQuote, setOptQuote] = useState<OptionQuoteState | null>(null);
   const [loadingQuote, setLoadingQuote] = useState(false);
   const [quoteRefreshTick, setQuoteRefreshTick] = useState(0);
+  const userEditedPricesRef = useRef(false);
   const [copiedContract, setCopiedContract] = useState(false);
 
   const [submitting, setSubmitting] = useState(false);
@@ -152,25 +160,27 @@ export function TradeTicketSheet({
     setSelectedStrike(sc.atm);
     setLots('1');
     setOptQuote(null);
+    userEditedPricesRef.current = false;
     setError(null);
     setSuccessMsg(null);
   }, [alert, initialMode, baseSpot]);
 
-  // Fetch live Fyers / Black-Scholes option quote whenever contract selection changes
+  // Fetch live Fyers / Black-Scholes option quote on contract change/manual refresh and poll every 3s while open
   useEffect(() => {
     if (!alert || !isFnoStock || instrument !== 'OPTION' || selectedStrike <= 0 || baseSpot <= 0) {
       return;
     }
 
     let cancelled = false;
-    const applyEstimate = (q: OptionQuoteState) => {
+    const applyEstimate = (q: OptionQuoteState, updatePriceFields: boolean) => {
+      setOptQuote(q);
+      if (!updatePriceFields) return;
       const prem = roundTick(Math.max(0.05, q.premium));
       const absDelta = Math.max(0.15, Math.min(0.95, Math.abs(q.delta)));
       const slPts = roundTick(
         Math.min(prem - 0.05, Math.max(0.05, baseStockSlDist * absDelta))
       );
       const tgtPts = roundTick(Math.max(0.05, baseStockTgtDist * absDelta));
-      setOptQuote(q);
       setOptEntry(prem);
       setOptSl(roundTick(Math.max(0.05, prem - slPts)));
       setOptTarget(roundTick(prem + tgtPts));
@@ -178,50 +188,81 @@ export function TradeTicketSheet({
 
     const localEst = estimateBlackScholesOption(baseSpot, selectedStrike, optionType);
     const localExp = getNextMonthlyExpiry();
-    applyEstimate({
-      premium: localEst.premium,
-      delta: localEst.delta,
-      dteDays: localEst.dteDays,
-      expiryDate: localEst.expiryDate || localExp.dateStr,
-      fyersSymbol: formatFyersOptionSymbol(alert.ticker, selectedStrike, optionType),
-      source: 'bs_estimate',
-    });
+    userEditedPricesRef.current = false;
+    applyEstimate(
+      {
+        premium: localEst.premium,
+        delta: localEst.delta,
+        dteDays: localEst.dteDays,
+        expiryDate: localEst.expiryDate || localExp.dateStr,
+        fyersSymbol: formatFyersOptionSymbol(alert.ticker, selectedStrike, optionType),
+        source: 'bs_estimate',
+        feed: 'bs_estimate',
+        ageSec: null,
+        isFresh: false,
+      },
+      true
+    );
 
-    setLoadingQuote(true);
     const params = new URLSearchParams({
       ticker: alert.ticker,
       spot: String(baseSpot),
       strike: String(selectedStrike),
       type: optionType,
     });
-    fetch(`/api/options/quote?${params.toString()}`, { credentials: 'include' })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((j: (OptionQuoteState & { ok?: boolean }) | null) => {
-        if (cancelled || !j?.ok || !Number.isFinite(j.premium) || j.premium <= 0) return;
-        applyEstimate({
-          premium: j.premium,
-          delta: j.delta,
-          dteDays: j.dteDays,
-          expiryDate: j.expiryDate,
-          fyersSymbol:
-            j.fyersSymbol || formatFyersOptionSymbol(alert.ticker, selectedStrike, optionType),
-          source: j.source === 'fyers_live' ? 'fyers_live' : 'bs_estimate',
-          lotSize: typeof j.lotSize === 'number' && j.lotSize > 0 ? j.lotSize : undefined,
-          tickSize: typeof j.tickSize === 'number' && j.tickSize > 0 ? j.tickSize : undefined,
-          lotSource: j.lotSource === 'fyers_master' ? 'fyers_master' : 'static_fallback',
-          strikes: Array.isArray(j.strikes) && j.strikes.length > 0 ? j.strikes : undefined,
-          atmStrike: typeof j.atmStrike === 'number' && j.atmStrike > 0 ? j.atmStrike : undefined,
-        });
-      })
-      .catch(() => {
-        // Keep immediate Black-Scholes estimate
-      })
-      .finally(() => {
-        if (!cancelled) setLoadingQuote(false);
-      });
 
+    const fetchQuote = (isBackgroundPoll: boolean) => {
+      if (cancelled || (isBackgroundPoll && typeof document !== 'undefined' && document.hidden)) {
+        return;
+      }
+      if (!isBackgroundPoll) setLoadingQuote(true);
+      fetch(`/api/options/quote?${params.toString()}`, { credentials: 'include' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((j: (OptionQuoteState & { ok?: boolean }) | null) => {
+          if (cancelled || !j?.ok || !Number.isFinite(j.premium) || j.premium <= 0) return;
+          const shouldOverwriteInputs = !isBackgroundPoll || !userEditedPricesRef.current;
+          applyEstimate(
+            {
+              premium: j.premium,
+              delta: j.delta,
+              dteDays: j.dteDays,
+              expiryDate: j.expiryDate,
+              fyersSymbol:
+                j.fyersSymbol || formatFyersOptionSymbol(alert.ticker, selectedStrike, optionType),
+              source: j.source === 'fyers_live' ? 'fyers_live' : 'bs_estimate',
+              feed:
+                j.feed === 'fyers_quotes' || j.feed === 'options_chain' || j.feed === 'bs_estimate'
+                  ? j.feed
+                  : undefined,
+              bid: typeof j.bid === 'number' && j.bid > 0 ? j.bid : undefined,
+              ask: typeof j.ask === 'number' && j.ask > 0 ? j.ask : undefined,
+              spread: typeof j.spread === 'number' && j.spread >= 0 ? j.spread : undefined,
+              ageSec: typeof j.ageSec === 'number' ? j.ageSec : null,
+              isFresh: typeof j.isFresh === 'boolean' ? j.isFresh : undefined,
+              staleReason: typeof j.staleReason === 'string' ? j.staleReason : undefined,
+              lotSize: typeof j.lotSize === 'number' && j.lotSize > 0 ? j.lotSize : undefined,
+              tickSize: typeof j.tickSize === 'number' && j.tickSize > 0 ? j.tickSize : undefined,
+              lotSource: j.lotSource === 'fyers_master' ? 'fyers_master' : 'static_fallback',
+              strikes: Array.isArray(j.strikes) && j.strikes.length > 0 ? j.strikes : undefined,
+              atmStrike:
+                typeof j.atmStrike === 'number' && j.atmStrike > 0 ? j.atmStrike : undefined,
+            },
+            shouldOverwriteInputs
+          );
+        })
+        .catch(() => {
+          // Keep last valid quote / Black-Scholes estimate
+        })
+        .finally(() => {
+          if (!cancelled && !isBackgroundPoll) setLoadingQuote(false);
+        });
+    };
+
+    fetchQuote(false);
+    const timer = window.setInterval(() => fetchQuote(true), 3000);
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
     };
   }, [
     alert,
@@ -701,15 +742,41 @@ export function TradeTicketSheet({
                   Exp {optQuote?.expiryDate || getNextMonthlyExpiry().dateStr}
                   {optQuote ? ` · ${optQuote.dteDays}d · Δ ${optQuote.delta.toFixed(2)}` : ''}
                   {' · '}
-                  <strong className={optQuote?.source === 'fyers_live' ? 'text-emerald-700 dark:text-emerald-400' : ''}>
+                  <strong
+                    className={
+                      optQuote?.source === 'fyers_live' && optQuote.isFresh !== false
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-amber-700 dark:text-amber-400'
+                    }
+                  >
                     {loadingQuote
                       ? 'Fetching…'
                       : optQuote?.source === 'fyers_live'
-                      ? 'Fyers Live'
+                      ? optQuote.isFresh === false
+                        ? optQuote.ageSec !== null && optQuote.ageSec !== undefined && optQuote.ageSec > 120
+                          ? `Stale (${optQuote.ageSec}s ago)`
+                          : 'Market closed'
+                        : `Fyers Live${optQuote.ageSec !== null && optQuote.ageSec !== undefined ? ` · ${optQuote.ageSec}s` : ''}`
                       : 'Est. BS'}
                   </strong>
                 </span>
               </div>
+              {optQuote && (optQuote.bid !== undefined || optQuote.ask !== undefined || (optQuote.source === 'fyers_live' && optQuote.isFresh === false)) && (
+                <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono tabular-nums">
+                  {optQuote.bid !== undefined && optQuote.ask !== undefined ? (
+                    <span className="text-slate-600 dark:text-slate-400">
+                      LTP ₹{optQuote.premium.toFixed(2)} · Bid ₹{optQuote.bid.toFixed(2)} / Ask ₹{optQuote.ask.toFixed(2)}
+                    </span>
+                  ) : (
+                    <span />
+                  )}
+                  {optQuote.source === 'fyers_live' && optQuote.isFresh === false && (
+                    <span className="text-amber-700 dark:text-amber-400 font-medium">
+                      {optQuote.staleReason || 'Quote may be stale — verify in Fyers'}
+                    </span>
+                  )}
+                </div>
+              )}
             </div>
           ) : (
             <div className="space-y-1.5 p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
@@ -924,8 +991,10 @@ export function TradeTicketSheet({
                 value={isOption ? optEntry : eqEntry}
                 onChange={(e) => {
                   const val = Number(e.target.value) || 0;
-                  if (isOption) setOptEntry(val);
-                  else setEqEntry(val);
+                  if (isOption) {
+                    userEditedPricesRef.current = true;
+                    setOptEntry(val);
+                  } else setEqEntry(val);
                   setConfirmLive(false);
                 }}
                 className="w-full min-h-[44px] px-3 text-sm font-mono tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-slate-900 dark:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
@@ -943,8 +1012,10 @@ export function TradeTicketSheet({
                 value={isOption ? optSl : eqSl}
                 onChange={(e) => {
                   const val = Number(e.target.value) || 0;
-                  if (isOption) setOptSl(val);
-                  else setEqSl(val);
+                  if (isOption) {
+                    userEditedPricesRef.current = true;
+                    setOptSl(val);
+                  } else setEqSl(val);
                   setConfirmLive(false);
                 }}
                 className="w-full min-h-[44px] px-3 text-sm font-mono tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-red-700 dark:text-red-400 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
@@ -965,8 +1036,10 @@ export function TradeTicketSheet({
                 disabled={exitLegMode === 'sl_only'}
                 onChange={(e) => {
                   const val = Number(e.target.value) || 0;
-                  if (isOption) setOptTarget(val);
-                  else setEqTarget(val);
+                  if (isOption) {
+                    userEditedPricesRef.current = true;
+                    setOptTarget(val);
+                  } else setEqTarget(val);
                   setConfirmLive(false);
                 }}
                 className="w-full min-h-[44px] px-3 text-sm font-mono tabular-nums bg-white dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-lg text-emerald-700 dark:text-emerald-400 disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"

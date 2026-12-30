@@ -82,6 +82,12 @@ export function OptionCapitalCalculator({
     ivPct: number;
     lotSize?: number;
     source: 'fyers_live' | 'bs_estimate';
+    feed?: 'fyers_quotes' | 'options_chain' | 'bs_estimate';
+    bid?: number;
+    ask?: number;
+    ageSec?: number | null;
+    isFresh?: boolean;
+    staleReason?: string;
   } | null>(null);
   const lotSize = serverQuote?.lotSize && serverQuote.lotSize > 0 ? serverQuote.lotSize : staticLotSize;
   const [copiedContract, setCopiedContract] = useState(false);
@@ -94,7 +100,7 @@ export function OptionCapitalCalculator({
     setServerQuote(null);
   }, [ticker, defaultOptionType]);
 
-  // Query backend /api/options/quote for the auto-selected ATM strike
+  // Query backend /api/options/quote for the auto-selected ATM strike and refresh every 3s while visible
   useEffect(() => {
     if (!isFno || spotPrice <= 0 || atmStrike <= 0) return;
     let cancelled = false;
@@ -105,26 +111,43 @@ export function OptionCapitalCalculator({
       type: optionType,
       iv: String(ivPct),
     });
-    fetch(`/api/options/quote?${params.toString()}`, { credentials: 'include' })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((j) => {
-        if (!cancelled && j?.ok && typeof j.premium === 'number') {
-          setServerQuote({
-            premium: j.premium,
-            delta: j.delta,
-            dteDays: j.dteDays,
-            expiryDate: j.expiryDate,
-            ivPct: j.ivPct,
-            lotSize: typeof j.lotSize === 'number' && j.lotSize > 0 ? j.lotSize : undefined,
-            source: j.source === 'fyers_live' ? 'fyers_live' : 'bs_estimate',
-          });
-        }
-      })
-      .catch(() => {
-        // Silent fallback to local Black-Scholes estimator below
-      });
+
+    const loadQuote = () => {
+      if (cancelled || (typeof document !== 'undefined' && document.hidden)) return;
+      fetch(`/api/options/quote?${params.toString()}`, { credentials: 'include' })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((j) => {
+          if (!cancelled && j?.ok && typeof j.premium === 'number') {
+            setServerQuote({
+              premium: j.premium,
+              delta: j.delta,
+              dteDays: j.dteDays,
+              expiryDate: j.expiryDate,
+              ivPct: j.ivPct,
+              lotSize: typeof j.lotSize === 'number' && j.lotSize > 0 ? j.lotSize : undefined,
+              source: j.source === 'fyers_live' ? 'fyers_live' : 'bs_estimate',
+              feed:
+                j.feed === 'fyers_quotes' || j.feed === 'options_chain' || j.feed === 'bs_estimate'
+                  ? j.feed
+                  : undefined,
+              bid: typeof j.bid === 'number' && j.bid > 0 ? j.bid : undefined,
+              ask: typeof j.ask === 'number' && j.ask > 0 ? j.ask : undefined,
+              ageSec: typeof j.ageSec === 'number' ? j.ageSec : null,
+              isFresh: typeof j.isFresh === 'boolean' ? j.isFresh : undefined,
+              staleReason: typeof j.staleReason === 'string' ? j.staleReason : undefined,
+            });
+          }
+        })
+        .catch(() => {
+          // Silent fallback to local Black-Scholes estimator below
+        });
+    };
+
+    loadQuote();
+    const timer = window.setInterval(loadQuote, 3000);
     return () => {
       cancelled = true;
+      window.clearInterval(timer);
     };
   }, [isFno, ticker, spotPrice, atmStrike, optionType, ivPct]);
 
@@ -479,6 +502,24 @@ export function OptionCapitalCalculator({
               <div className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
                 {optionMetrics.lots} lot × {optionMetrics.lotSize} = {optionMetrics.totalOptionQty} qty
               </div>
+              {serverQuote && (
+                <div
+                  className={`text-[10px] font-mono tabular-nums pt-0.5 ${
+                    serverQuote.source === 'fyers_live' && serverQuote.isFresh !== false
+                      ? 'text-emerald-700 dark:text-emerald-400'
+                      : 'text-amber-700 dark:text-amber-400'
+                  }`}
+                >
+                  {serverQuote.source === 'fyers_live'
+                    ? serverQuote.isFresh === false
+                      ? serverQuote.staleReason || 'Stale quote'
+                      : `Fyers Live${serverQuote.ageSec !== null && serverQuote.ageSec !== undefined ? ` · ${serverQuote.ageSec}s ago` : ''}`
+                    : serverQuote.staleReason || 'Est. BS (connect Fyers)'}
+                  {serverQuote.bid !== undefined && serverQuote.ask !== undefined
+                    ? ` · Bid ₹${serverQuote.bid.toFixed(2)} / Ask ₹${serverQuote.ask.toFixed(2)}`
+                    : ''}
+                </div>
+              )}
             </div>
 
             <div className="p-3.5 rounded-xl bg-blue-50/60 dark:bg-blue-950/25 border border-blue-200/80 dark:border-blue-900/60 space-y-0.5">

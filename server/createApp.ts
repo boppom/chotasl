@@ -1304,6 +1304,183 @@ export function createApiApp() {
     return null;
   };
 
+  const MAX_LIVE_QUOTE_AGE_SEC = 120;
+  const FYERS_SYMBOL_REGEX = /^NSE:[A-Z0-9&-]{2,40}$/;
+
+  interface FyersDirectQuote {
+    symbol: string;
+    lp: number;
+    bid?: number;
+    ask?: number;
+    spread?: number;
+    volume?: number;
+    ch?: number;
+    chp?: number;
+    quoteTimestamp?: number; // unix epoch seconds
+    ageSec: number | null;
+    isFresh: boolean;
+    staleReason?: string;
+  }
+
+  const normalizeEpochSec = (raw: unknown): number | undefined => {
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n <= 0) return undefined;
+    // Fyers usually sends unix seconds, guard against milliseconds just in case
+    return n > 1e12 ? Math.floor(n / 1000) : Math.floor(n);
+  };
+
+  async function fetchFyersDirectQuotes(
+    symbols: string[],
+    creds: ReturnType<typeof getFyersCredentials>,
+    accessToken?: string
+  ): Promise<Map<string, FyersDirectQuote>> {
+    const result = new Map<string, FyersDirectQuote>();
+    if (!creds.clientId || !accessToken || symbols.length === 0) return result;
+    const unique = Array.from(
+      new Set(symbols.map((s) => s.trim().toUpperCase()).filter((s) => FYERS_SYMBOL_REGEX.test(s)))
+    ).slice(0, 50);
+    if (unique.length === 0) return result;
+
+    try {
+      const url = new URL(`${FYERS_API_HOST}/data/quotes`);
+      url.searchParams.set('symbols', unique.join(','));
+      const fResp = await fyersFetch(url.toString(), {
+        method: 'GET',
+        headers: {
+          Authorization: `${creds.clientId}:${accessToken}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (!fResp.ok) return result;
+      const json = (await fResp.json()) as {
+        s?: string;
+        d?: Array<{
+          n?: string;
+          s?: string;
+          v?: {
+            lp?: number;
+            bid?: number;
+            ask?: number;
+            spread?: number;
+            volume?: number;
+            ch?: number;
+            chp?: number;
+            lp_time?: number | string;
+            tt?: number | string;
+          };
+        }>;
+      };
+      if (json.s !== 'ok' || !Array.isArray(json.d)) return result;
+
+      const nowSec = Math.floor(Date.now() / 1000);
+      const marketOpen = getIstNowParts().isMarketOpen;
+
+      for (const item of json.d) {
+        const sym = String(item.n ?? '').trim().toUpperCase();
+        const v = item.v;
+        const lp = Number(v?.lp);
+        if (!sym || item.s !== 'ok' || !Number.isFinite(lp) || lp <= 0) continue;
+
+        const bidRaw = Number(v?.bid);
+        const askRaw = Number(v?.ask);
+        const bid = Number.isFinite(bidRaw) && bidRaw > 0 ? round2(bidRaw) : undefined;
+        const ask = Number.isFinite(askRaw) && askRaw > 0 ? round2(askRaw) : undefined;
+        const spreadRaw = Number(v?.spread);
+        const spread =
+          Number.isFinite(spreadRaw) && spreadRaw >= 0
+            ? round2(spreadRaw)
+            : bid !== undefined && ask !== undefined && ask >= bid
+            ? round2(ask - bid)
+            : undefined;
+        const volRaw = Number(v?.volume);
+        const chRaw = Number(v?.ch);
+        const chpRaw = Number(v?.chp);
+        const quoteTimestamp = normalizeEpochSec(v?.lp_time ?? v?.tt);
+        const ageSec =
+          quoteTimestamp !== undefined ? Math.max(0, nowSec - quoteTimestamp) : null;
+
+        let isFresh = false;
+        let staleReason: string | undefined;
+        if (!marketOpen) {
+          isFresh = false;
+          staleReason = 'Market closed (last traded price)';
+        } else if (ageSec !== null && ageSec > MAX_LIVE_QUOTE_AGE_SEC) {
+          isFresh = false;
+          staleReason = `Stale quote (${ageSec}s since last trade)`;
+        } else {
+          isFresh = true;
+        }
+
+        result.set(sym, {
+          symbol: sym,
+          lp: round2(lp),
+          bid,
+          ask,
+          spread,
+          volume: Number.isFinite(volRaw) && volRaw >= 0 ? volRaw : undefined,
+          ch: Number.isFinite(chRaw) ? round2(chRaw) : undefined,
+          chp: Number.isFinite(chpRaw) ? round2(chpRaw) : undefined,
+          quoteTimestamp,
+          ageSec,
+          isFresh,
+          staleReason,
+        });
+      }
+    } catch {
+      // Return empty map so callers fall back cleanly
+    }
+    return result;
+  }
+
+  app.get('/api/fyers/quotes', async (req: Request, res: Response) => {
+    const creds = getFyersCredentials();
+    const tokenInfo = getActiveFyersToken(req);
+    if (tokenInfo.source === 'oauth' && req.headers.origin && !isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ ok: false, quotes: {}, error: 'Forbidden origin for live quotes.' });
+      return;
+    }
+    if (!creds.clientId || !tokenInfo.accessToken) {
+      res.status(400).json({
+        ok: false,
+        quotes: {},
+        error: 'Fyers is not connected yet. Connect Fyers first to stream live quotes.',
+      });
+      return;
+    }
+
+    const rawSymbols = String(req.query.symbols ?? '')
+      .split(',')
+      .map((s) => s.trim().toUpperCase())
+      .filter(Boolean);
+    if (rawSymbols.length === 0) {
+      res.status(400).json({ ok: false, quotes: {}, error: 'Provide at least one NSE symbol.' });
+      return;
+    }
+    if (rawSymbols.length > 25) {
+      res.status(400).json({ ok: false, quotes: {}, error: 'Maximum 25 symbols per quote request.' });
+      return;
+    }
+    const invalid = rawSymbols.find((s) => !FYERS_SYMBOL_REGEX.test(s));
+    if (invalid) {
+      res.status(400).json({ ok: false, quotes: {}, error: `Invalid NSE symbol format: ${invalid}` });
+      return;
+    }
+
+    const map = await fetchFyersDirectQuotes(rawSymbols, creds, tokenInfo.accessToken);
+    const quotes: Record<string, FyersDirectQuote> = {};
+    for (const [sym, q] of map.entries()) {
+      quotes[sym] = q;
+    }
+    res.json({
+      ok: true,
+      feed: 'fyers_quotes',
+      fetchedAt: Date.now(),
+      marketOpen: getIstNowParts().isMarketOpen,
+      quotes,
+    });
+  });
+
   async function resolveOptionQuoteData(params: {
     ticker: string;
     spot: number;
@@ -1324,6 +1501,14 @@ export function createApiApp() {
     expiryDate: string;
     ivPct: number;
     source: 'fyers_live' | 'bs_estimate';
+    feed: 'fyers_quotes' | 'options_chain' | 'bs_estimate';
+    bid?: number;
+    ask?: number;
+    spread?: number;
+    quoteTimestamp?: number;
+    ageSec: number | null;
+    isFresh: boolean;
+    staleReason?: string;
     lotSize: number;
     tickSize: number;
     lotSource: 'fyers_master' | 'static_fallback';
@@ -1335,6 +1520,7 @@ export function createApiApp() {
     const targetExpiry = getNextMonthlyExpiry();
     const targetYearMonth = targetExpiry.dateStr.slice(0, 7);
     const todayIstUtc = getIstTodayUtcMs();
+    const marketOpen = getIstNowParts().isMarketOpen;
     const masterMeta = masterLookup.meta;
     const masterContract = lookupLiveOptionContract(masterMeta, strike, optType);
     const masterChoices = masterMeta ? resolveStrikeChoicesFromMeta(masterMeta, spot) : null;
@@ -1343,6 +1529,8 @@ export function createApiApp() {
     const liveLotSource: 'fyers_master' | 'static_fallback' = masterMeta
       ? 'fyers_master'
       : 'static_fallback';
+    const candidateSymbol =
+      masterContract?.symbol || formatFyersOptionSymbol(ticker, strike, optType);
     const masterExtraFields = {
       lotSize: liveLotSize,
       tickSize: liveTickSize,
@@ -1353,10 +1541,39 @@ export function createApiApp() {
     };
 
     if (creds.clientId && accessToken) {
+      // 1) Fast direct Fyers /data/quotes lookup on the exact option contract symbol (same feed as WebSocket/terminal)
+      const directMap = await fetchFyersDirectQuotes([candidateSymbol], creds, accessToken);
+      const directHit = directMap.get(candidateSymbol.toUpperCase());
+      if (directHit && directHit.lp > 0) {
+        const est = estimateBlackScholesOption(spot, strike, optType, ivPct / 100);
+        return {
+          ticker,
+          strike,
+          optionType: optType,
+          fyersSymbol: directHit.symbol,
+          premium: directHit.lp,
+          delta: est.delta,
+          dteDays: est.dteDays,
+          expiryDate: masterMeta?.expiryDate ?? est.expiryDate,
+          ivPct: est.ivPct,
+          source: 'fyers_live',
+          feed: 'fyers_quotes',
+          bid: directHit.bid,
+          ask: directHit.ask,
+          spread: directHit.spread,
+          quoteTimestamp: directHit.quoteTimestamp,
+          ageSec: directHit.ageSec,
+          isFresh: directHit.isFresh,
+          staleReason: directHit.staleReason,
+          ...masterExtraFields,
+        };
+      }
+
+      // 2) Fallback: Fyers options-chain-v3 if the direct quote symbol wasn't returned
       try {
         const fyersSym = toFyersSymbol(ticker);
         const fetchChain = async (expiryTimestamp?: string) => {
-          const url = new URL('https://api-t1.fyers.in/data/options-chain-v3');
+          const url = new URL(`${FYERS_API_HOST}/data/options-chain-v3`);
           url.searchParams.set('symbol', fyersSym);
           url.searchParams.set('strikecount', '5');
           if (expiryTimestamp) url.searchParams.set('timestamp', expiryTimestamp);
@@ -1368,7 +1585,14 @@ export function createApiApp() {
           return (await fResp.json()) as {
             data?: {
               expiryData?: { date?: string; expiry?: string | number; timestamp?: string | number }[];
-              optionsChain?: { symbol?: string; strike_price?: number; option_type?: string; ltp?: number }[];
+              optionsChain?: {
+                symbol?: string;
+                strike_price?: number;
+                option_type?: string;
+                ltp?: number;
+                bid?: number;
+                ask?: number;
+              }[];
             };
           };
         };
@@ -1421,20 +1645,29 @@ export function createApiApp() {
         if (hit) {
           const est = estimateBlackScholesOption(spot, strike, optType, ivPct / 100);
           const matchedSymbol = String(hit.symbol ?? '').trim().toUpperCase();
+          const bidRaw = Number(hit.bid);
+          const askRaw = Number(hit.ask);
+          const bid = Number.isFinite(bidRaw) && bidRaw > 0 ? round2(bidRaw) : undefined;
+          const ask = Number.isFinite(askRaw) && askRaw > 0 ? round2(askRaw) : undefined;
           return {
             ticker,
             strike,
             optionType: optType,
-            fyersSymbol:
-              matchedSymbol ||
-              masterContract?.symbol ||
-              formatFyersOptionSymbol(ticker, strike, optType),
+            fyersSymbol: matchedSymbol || candidateSymbol,
             premium: round2(Number(hit.ltp)),
             delta: est.delta,
             dteDays: est.dteDays,
             expiryDate: matchedExpiry?.date ?? masterMeta?.expiryDate ?? est.expiryDate,
             ivPct: est.ivPct,
             source: 'fyers_live',
+            feed: 'options_chain',
+            bid,
+            ask,
+            spread:
+              bid !== undefined && ask !== undefined && ask >= bid ? round2(ask - bid) : undefined,
+            ageSec: 0,
+            isFresh: marketOpen,
+            staleReason: marketOpen ? undefined : 'Market closed (last traded price)',
             ...masterExtraFields,
           };
         }
@@ -1448,9 +1681,16 @@ export function createApiApp() {
       ticker,
       strike,
       optionType: optType,
-      fyersSymbol: masterContract?.symbol || formatFyersOptionSymbol(ticker, strike, optType),
+      fyersSymbol: candidateSymbol,
       ...est,
       expiryDate: masterMeta?.expiryDate ?? est.expiryDate,
+      feed: 'bs_estimate',
+      ageSec: null,
+      isFresh: false,
+      staleReason:
+        creds.clientId && accessToken
+          ? 'Live Fyers quote unavailable (estimated)'
+          : 'Fyers disconnected (estimated price)',
       ...masterExtraFields,
     };
   }
@@ -1651,6 +1891,17 @@ export function createApiApp() {
         res.status(503).json({
           ok: false,
           error: 'Real-time Fyers option LTP unavailable (refusing Black-Scholes estimate for live order).',
+        });
+        return;
+      }
+      if (
+        requestedMode === 'live' &&
+        liveQuote.ageSec !== null &&
+        liveQuote.ageSec > MAX_LIVE_QUOTE_AGE_SEC
+      ) {
+        res.status(503).json({
+          ok: false,
+          error: `Stale Fyers option quote (${liveQuote.ageSec}s old) — refusing live order on outdated price.`,
         });
         return;
       }
