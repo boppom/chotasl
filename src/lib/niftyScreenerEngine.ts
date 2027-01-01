@@ -51,6 +51,30 @@ export interface NiftyMarketPayload {
   warnings: string[];
 }
 
+export interface NiftyBreadthStock {
+  symbol: string;
+  ltp: number;
+  prevClose: number;
+  changePct: number;
+}
+
+export interface NiftyBreadthPayload {
+  ok: boolean;
+  source: 'fyers' | 'yahoo_fallback';
+  advances: number;
+  declines: number;
+  unchanged: number;
+  total: number;
+  ratio: number; // advances / max(1, declines)
+  advancePct: number; // 0-100
+  bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+  ceSupported: boolean;
+  peSupported: boolean;
+  topGainers: NiftyBreadthStock[];
+  topLosers: NiftyBreadthStock[];
+  updatedAtIst: string;
+}
+
 export interface NiftyAlgoConfig {
   mode: 'paper' | 'live';
   strikeMode: NiftyStrikeMode;
@@ -61,8 +85,11 @@ export interface NiftyAlgoConfig {
   trailingSlEnabled: boolean;
   useVolumeFilter: boolean;
   useVwapFilter: boolean;
+  useBreadthFilter: boolean; // block CE if declines >= advances, block PE if advances >= declines
   useFuturesProxy: boolean;
   maxTradesPerDay: number;
+  maxDailyLossInr: number;
+  dailyProfitLockInr: number;
   windowStartHm: string; // default '09:20'
   windowEndHm: string; // default '15:00'
   squareOffHm: string; // default '15:15'
@@ -78,8 +105,11 @@ export const DEFAULT_NIFTY_CONFIG: NiftyAlgoConfig = {
   trailingSlEnabled: true,
   useVolumeFilter: true,
   useVwapFilter: true,
+  useBreadthFilter: true,
   useFuturesProxy: false,
   maxTradesPerDay: 3,
+  maxDailyLossInr: 2600,
+  dailyProfitLockInr: 5200,
   windowStartHm: '09:20',
   windowEndHm: '15:00',
   squareOffHm: '15:15',
@@ -349,9 +379,9 @@ export function evaluateLatestNiftyCandle(
     const barVolOk = !config.useVolumeFilter || !hasAnyVolume || (barVolAvail && bar.volume > p.volSma20!);
 
     const hasRecentCrossUp =
-      crossUp || (recentCrossUpIdx >= 0 && i - recentCrossUpIdx <= 5 && p.rsi4! > p.rsiWma21!);
+      crossUp || (recentCrossUpIdx >= 0 && i - recentCrossUpIdx <= 8 && p.rsi4! > p.rsiWma21!);
     const hasRecentCrossDown =
-      crossDown || (recentCrossDownIdx >= 0 && i - recentCrossDownIdx <= 5 && p.rsi4! < p.rsiWma21!);
+      crossDown || (recentCrossDownIdx >= 0 && i - recentCrossDownIdx <= 8 && p.rsi4! < p.rsiWma21!);
 
     if (bothGreen && barBullVwap && barVolOk && (crossUp || (turnedBothGreen && hasRecentCrossUp))) {
       const kind = crossUp ? 'simultaneous_cross' : 'st_confirm_after_cross';
@@ -833,9 +863,9 @@ export function collectNiftySessionAlerts(
     const barVolOk = !config.useVolumeFilter || !hasAnyVolume || (barVolAvail && bar.volume > p.volSma20!);
 
     const hasRecentCrossUp =
-      crossUp || (recentCrossUpIdx >= 0 && i - recentCrossUpIdx <= 5 && p.rsi4! > p.rsiWma21!);
+      crossUp || (recentCrossUpIdx >= 0 && i - recentCrossUpIdx <= 8 && p.rsi4! > p.rsiWma21!);
     const hasRecentCrossDown =
-      crossDown || (recentCrossDownIdx >= 0 && i - recentCrossDownIdx <= 5 && p.rsi4! < p.rsiWma21!);
+      crossDown || (recentCrossDownIdx >= 0 && i - recentCrossDownIdx <= 8 && p.rsi4! < p.rsiWma21!);
 
     if (bothGreen && barBullVwap && barVolOk && (crossUp || (turnedBothGreen && hasRecentCrossUp))) {
       const kind = crossUp ? 'simultaneous_cross' : 'st_confirm_after_cross';

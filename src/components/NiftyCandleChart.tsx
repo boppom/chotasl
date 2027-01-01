@@ -195,8 +195,8 @@ export function NiftyCandleChart({
           <div className="flex flex-wrap items-center gap-3 text-[10px] font-mono text-slate-500 dark:text-slate-400">
             {showOverlays && (
               <>
-                <span className="inline-flex items-center gap-1">
-                  <span className="w-2.5 h-0.5 bg-blue-500 inline-block" /> VWAP
+                <span className="inline-flex items-center gap-1 font-semibold text-sky-600 dark:text-sky-400">
+                  <span className="w-3 h-[2.5px] rounded-full bg-sky-500 inline-block" /> VWAP
                 </span>
                 <span className="inline-flex items-center gap-1">
                   <span className="w-2.5 h-0.5 bg-emerald-500 inline-block" />
@@ -355,16 +355,50 @@ export function NiftyCandleChart({
             );
           })}
 
-          {/* Overlay Indicator Lines (VWAP + True Green/Red Dual SuperTrend) */}
+          {/* Overlay Indicator Lines (Clear Solid VWAP + True Green/Red Dual SuperTrend) */}
           {showOverlays && indSlice && (
             <>
               <path
                 d={buildOverlayPath((p) => p.vwap)}
                 fill="none"
-                stroke="#3b82f6"
-                strokeWidth="1.3"
-                strokeDasharray="3 3"
+                stroke="#0284c7"
+                strokeWidth="3.6"
+                strokeLinejoin="round"
+                strokeLinecap="round"
+                opacity={0.22}
               />
+              <path
+                d={buildOverlayPath((p) => p.vwap)}
+                fill="none"
+                stroke="#0ea5e9"
+                strokeWidth="2.2"
+                strokeLinejoin="round"
+                strokeLinecap="round"
+              />
+              {(() => {
+                const lastVwap = [...indSlice].reverse().find((p) => p.vwap !== null)?.vwap ?? null;
+                if (lastVwap === null) return null;
+                const yV = yPrice(lastVwap);
+                return (
+                  <g>
+                    <rect
+                      x={width - padRight + 1}
+                      y={yV - 6.5}
+                      width={padRight - 2}
+                      height={13}
+                      rx={3}
+                      fill="#0284c7"
+                    />
+                    <text
+                      x={width - padRight + 5}
+                      y={yV + 3}
+                      className="fill-white text-[9px] font-mono font-bold tabular-nums"
+                    >
+                      V {lastVwap >= 1000 ? lastVwap.toFixed(0) : lastVwap.toFixed(1)}
+                    </text>
+                  </g>
+                );
+              })()}
               {buildStSegments(
                 (p) => p.st14_2,
                 (p) => p.st14_2Dir

@@ -966,4 +966,186 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
 
     res.json(report);
   });
+
+  // Live NIFTY 50 Market Breadth (Advance / Decline)
+  const NIFTY50_CONSTITUENTS: string[] = [
+    'ADANIENT', 'ADANIPORTS', 'APOLLOHOSP', 'ASIANPAINT', 'AXISBANK',
+    'BAJAJ-AUTO', 'BAJFINANCE', 'BAJAJFINSV', 'BEL', 'BHARTIARTL',
+    'BPCL', 'BRITANNIA', 'CIPLA', 'COALINDIA', 'DRREDDY',
+    'EICHERMOT', 'ETERNAL', 'GRASIM', 'HCLTECH', 'HDFCBANK',
+    'HDFCLIFE', 'HEROMOTOCO', 'HINDALCO', 'HINDUNILVR', 'ICICIBANK',
+    'INDUSINDBK', 'INFY', 'ITC', 'JIOFIN', 'JSWSTEEL',
+    'KOTAKBANK', 'LT', 'M&M', 'MARUTI', 'NESTLEIND',
+    'NTPC', 'ONGC', 'POWERGRID', 'RELIANCE', 'SBILIFE',
+    'SBIN', 'SHRIRAMFIN', 'SUNPHARMA', 'TATACONSUM', 'TATAMOTORS',
+    'TATASTEEL', 'TCS', 'TECHM', 'TITAN', 'TRENT',
+  ];
+
+  let breadthCache: {
+    key: string;
+    expiresAt: number;
+    payload: {
+      ok: true;
+      source: 'fyers' | 'yahoo_fallback';
+      advances: number;
+      declines: number;
+      unchanged: number;
+      total: number;
+      ratio: number;
+      advancePct: number;
+      bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL';
+      ceSupported: boolean;
+      peSupported: boolean;
+      topGainers: Array<{ symbol: string; ltp: number; prevClose: number; changePct: number }>;
+      topLosers: Array<{ symbol: string; ltp: number; prevClose: number; changePct: number }>;
+      updatedAtIst: string;
+    };
+  } | null = null;
+
+  app.get('/api/nifty/breadth', async (req: Request, res: Response) => {
+    const creds = getFyersCredentials();
+    const tokenInfo = getActiveFyersToken(req);
+    const hasFyers = Boolean(creds.clientId && tokenInfo.accessToken);
+    const cacheKey = hasFyers ? 'fyers' : 'yahoo';
+
+    if (breadthCache && breadthCache.key === cacheKey && breadthCache.expiresAt > Date.now()) {
+      res.json(breadthCache.payload);
+      return;
+    }
+
+    const stocks: Array<{ symbol: string; ltp: number; prevClose: number; changePct: number }> = [];
+    let source: 'fyers' | 'yahoo_fallback' = 'yahoo_fallback';
+
+    if (hasFyers) {
+      try {
+        const fyersSymbols = NIFTY50_CONSTITUENTS.map((s) => `NSE:${s}-EQ`).join(',');
+        const qUrl = new URL(`${FYERS_API_HOST}/data/quotes`);
+        qUrl.searchParams.set('symbols', fyersSymbols);
+        const qResp = await fyersFetch(qUrl.toString(), {
+          method: 'GET',
+          headers: {
+            Authorization: `${creds.clientId}:${tokenInfo.accessToken}`,
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (qResp.ok) {
+          const qJson = (await qResp.json()) as {
+            s?: string;
+            d?: Array<{
+              n?: string;
+              s?: string;
+              v?: { lp?: number; prev_close_price?: number; ch?: number; chp?: number };
+            }>;
+          };
+          if (qJson.s === 'ok' && Array.isArray(qJson.d)) {
+            for (const item of qJson.d) {
+              if (item.s !== 'ok' || !item.v) continue;
+              const rawSym = String(item.n ?? '').replace(/^NSE:/, '').replace(/-EQ$/, '');
+              const ltp = Number(item.v.lp);
+              const prevClose = Number(item.v.prev_close_price);
+              if (!rawSym || !Number.isFinite(ltp) || ltp <= 0) continue;
+              const changePct = Number.isFinite(Number(item.v.chp))
+                ? Number(item.v.chp)
+                : prevClose > 0
+                  ? ((ltp - prevClose) / prevClose) * 100
+                  : 0;
+              stocks.push({
+                symbol: rawSym,
+                ltp: round2(ltp),
+                prevClose: round2(prevClose > 0 ? prevClose : ltp),
+                changePct: round2(changePct),
+              });
+            }
+            if (stocks.length >= 25) source = 'fyers';
+          }
+        }
+      } catch {
+        // Fallback cleanly to Yahoo Finance quotes below
+      }
+    }
+
+    if (stocks.length < 25) {
+      stocks.length = 0;
+      const results = await Promise.allSettled(
+        NIFTY50_CONSTITUENTS.map(async (sym) => {
+          const ySym = encodeURIComponent(`${sym}.NS`);
+          const url = `https://query1.finance.yahoo.com/v8/finance/chart/${ySym}?interval=1d&range=2d`;
+          const resp = await fetch(url, {
+            headers: { 'User-Agent': 'Mozilla/5.0' },
+            signal: AbortSignal.timeout(6_000),
+          });
+          if (!resp.ok) return null;
+          const j = (await resp.json()) as {
+            chart?: {
+              result?: Array<{
+                meta?: { regularMarketPrice?: number; chartPreviousClose?: number; previousClose?: number };
+              }>;
+            };
+          };
+          const meta = j.chart?.result?.[0]?.meta;
+          const ltp = Number(meta?.regularMarketPrice);
+          const prevClose = Number(meta?.previousClose ?? meta?.chartPreviousClose);
+          if (!Number.isFinite(ltp) || ltp <= 0 || !Number.isFinite(prevClose) || prevClose <= 0) {
+            return null;
+          }
+          return {
+            symbol: sym,
+            ltp: round2(ltp),
+            prevClose: round2(prevClose),
+            changePct: round2(((ltp - prevClose) / prevClose) * 100),
+          };
+        })
+      );
+      for (const r of results) {
+        if (r.status === 'fulfilled' && r.value) stocks.push(r.value);
+      }
+      source = 'yahoo_fallback';
+    }
+
+    if (stocks.length === 0) {
+      res.status(502).json({ ok: false, error: 'Unable to fetch NIFTY 50 Advance/Decline breadth.' });
+      return;
+    }
+
+    let advances = 0;
+    let declines = 0;
+    let unchanged = 0;
+    for (const s of stocks) {
+      if (s.changePct > 0.01) advances += 1;
+      else if (s.changePct < -0.01) declines += 1;
+      else unchanged += 1;
+    }
+    const total = stocks.length;
+    const ratio = round2(declines > 0 ? advances / declines : advances);
+    const advancePct = round2(total > 0 ? (advances / total) * 100 : 50);
+    const bias: 'BULLISH' | 'BEARISH' | 'NEUTRAL' =
+      advances > declines ? 'BULLISH' : declines > advances ? 'BEARISH' : 'NEUTRAL';
+
+    const sortedDesc = [...stocks].sort((a, b) => b.changePct - a.changePct);
+    const ist = getIstNowParts();
+    const payload = {
+      ok: true as const,
+      source,
+      advances,
+      declines,
+      unchanged,
+      total,
+      ratio,
+      advancePct,
+      bias,
+      ceSupported: advances > declines,
+      peSupported: declines > advances,
+      topGainers: sortedDesc.slice(0, 3),
+      topLosers: [...sortedDesc].reverse().slice(0, 3),
+      updatedAtIst: `${ist.timeHms} IST`,
+    };
+
+    breadthCache = {
+      key: cacheKey,
+      expiresAt: Date.now() + (ist.isMarketOpen ? 20_000 : 60_000),
+      payload,
+    };
+    res.json(payload);
+  });
 }

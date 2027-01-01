@@ -4,10 +4,12 @@ import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
+  CheckCircle2,
   Pause,
   Play,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Square,
   Trash2,
 } from 'lucide-react';
@@ -19,6 +21,7 @@ import {
   evaluateLatestNiftyCandle,
   type NiftyActivePosition,
   type NiftyAlgoConfig,
+  type NiftyBreadthPayload,
   type NiftyClosedTrade,
   type NiftyFyersOrderFeedItem,
   type NiftyLogEntry,
@@ -117,6 +120,8 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
   const [liveOptTick, setLiveOptTick] = useState<number | null>(null);
   const [lastTickIst, setLastTickIst] = useState<string>('');
   const [alertFilter, setAlertFilter] = useState<'ALL' | 'TRIGGERED' | 'ARMED'>('ALL');
+  const [breadth, setBreadth] = useState<NiftyBreadthPayload | null>(null);
+  const [breadthLoading, setBreadthLoading] = useState(false);
   const [orderFeed, setOrderFeed] = useState<NiftyFyersOrderFeedItem[]>(() => {
     try {
       const raw = localStorage.getItem(STORAGE_ORDER_FEED_KEY);
@@ -133,6 +138,30 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
   const lastAutoTriggeredKeyRef = useRef<string>('');
   const activePosRef = useRef<NiftyActivePosition | null>(null);
   activePosRef.current = activePosition;
+
+  const fetchBreadth = useCallback(async () => {
+    setBreadthLoading(true);
+    try {
+      const resp = await fetch('/api/nifty/breadth', { credentials: 'include' });
+      if (!resp.ok) return;
+      const json = (await resp.json()) as NiftyBreadthPayload;
+      if (json.ok) setBreadth(json);
+    } catch {
+      // Keep last known breadth snapshot on transient error
+    } finally {
+      setBreadthLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void fetchBreadth();
+    const pollMs = data?.marketOpen ? 20_000 : 60_000;
+    const timer = window.setInterval(() => {
+      if (typeof document !== 'undefined' && document.hidden) return;
+      void fetchBreadth();
+    }, pollMs);
+    return () => window.clearInterval(timer);
+  }, [fetchBreadth, data?.marketOpen]);
 
   const updateConfig = useCallback((patch: Partial<NiftyAlgoConfig>) => {
     if (patch.mode && patch.mode !== config.mode) {
@@ -548,6 +577,42 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
       const tgtEst = Number((entryLtp + config.targetPoints).toFixed(2));
       const submittedAtFallback = `${data.sessionDate} ${nowIstHms()} IST`;
 
+      // Advance / Decline Market Breadth Entry Guard (block trade if breadth mismatches CE/PE direction)
+      const breadthFilterOn = config.useBreadthFilter !== false;
+      if (breadthFilterOn && breadth) {
+        const supported = signalType === 'CE' ? breadth.ceSupported : breadth.peSupported;
+        if (!supported) {
+          const msg = `Blocked BUY ${signalType}: Advance/Decline mismatch (Adv ${breadth.advances} vs Dec ${breadth.declines}, bias ${breadth.bias}).`;
+          const blockedItem: NiftyFyersOrderFeedItem = {
+            id: `OF-BD-${Date.now().toString(36)}`,
+            brokerOrderId: 'BREADTH_SKIP',
+            mode: config.mode,
+            orderType: 'LIMIT',
+            side: 'BUY',
+            signalType,
+            optionSymbol: symbol,
+            strike: selectedStrike,
+            qty,
+            lots: config.lots,
+            limitPrice: entryLtp,
+            fillPrice: 0,
+            slippagePts: 0,
+            spotTrigger,
+            slPrice: slEst,
+            targetPrice: tgtEst,
+            capitalRequired: Number((entryLtp * qty).toFixed(2)),
+            status: 'REJECTED',
+            submittedAtIst: submittedAtFallback,
+            candleTime,
+            message: msg,
+          };
+          setOrderFeed((prev) => [blockedItem, ...prev].slice(0, 60));
+          appendLog({ candleTime, action: 'SKIP', message: msg });
+          setError(msg);
+          return;
+        }
+      }
+
       if (config.mode === 'live' && (!fyersStatus?.configured || !liveConfirmed || !leg?.symbol)) {
         const msg = 'Blocked live entry: ensure Fyers is connected, live confirmation is checked, and option chain resolved.';
         const entryItem: NiftyFyersOrderFeedItem = {
@@ -699,7 +764,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
         setBusyOrder(false);
       }
     },
-    [data, busyOrder, config, fyersStatus?.configured, liveConfirmed, optionChartSide, liveOptTick, appendLog]
+    [data, busyOrder, config, fyersStatus?.configured, liveConfirmed, optionChartSide, liveOptTick, breadth, appendLog]
   );
 
   const executeExit = useCallback(
@@ -981,6 +1046,52 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
       ? latestPoint.rsi4 - latestPoint.rsiWma21
       : null;
 
+  const realizedPnlToday = useMemo(() => {
+    const today = data?.sessionDate;
+    const list = today
+      ? closedTrades.filter((t) => t.entryTimeIst.startsWith(today))
+      : closedTrades;
+    return list.reduce((sum, t) => sum + t.pnlRupees, 0);
+  }, [closedTrades, data?.sessionDate]);
+
+  const maxDailyLoss = Math.max(0, config.maxDailyLossInr ?? 2600);
+  const dailyProfitLock = Math.max(0, config.dailyProfitLockInr ?? 5200);
+  const dailyLossHit = maxDailyLoss > 0 && realizedPnlToday <= -maxDailyLoss;
+  const dailyProfitHit = dailyProfitLock > 0 && realizedPnlToday >= dailyProfitLock;
+
+  // Safety auto-pause if Daily Max Loss or Daily Profit Lock is reached
+  useEffect(() => {
+    if (!isRunning || activePosition) return;
+    if (dailyLossHit) {
+      setIsRunning(false);
+      appendLog({
+        candleTime: nowIstHm(),
+        action: 'INFO',
+        message: `Auto-paused: Daily Max Loss reached (${formatInr(realizedPnlToday)} ≤ −${formatInr(maxDailyLoss)}).`,
+      });
+    } else if (dailyProfitHit) {
+      setIsRunning(false);
+      appendLog({
+        candleTime: nowIstHm(),
+        action: 'INFO',
+        message: `Auto-paused: Daily Profit Lock reached (+${formatInr(realizedPnlToday)} ≥ +${formatInr(dailyProfitLock)}).`,
+      });
+    }
+  }, [isRunning, activePosition, dailyLossHit, dailyProfitHit, realizedPnlToday, maxDailyLoss, dailyProfitLock, appendLog]);
+
+  const breadthFilterOn = config.useBreadthFilter !== false;
+  const ceBreadthOk = !breadthFilterOn || !breadth ? true : breadth.ceSupported;
+  const peBreadthOk = !breadthFilterOn || !breadth ? true : breadth.peSupported;
+  const fyersReady = Boolean(fyersStatus?.configured);
+  const chainReady = Boolean(data?.recommendedCe?.symbol && data?.recommendedPe?.symbol);
+  const preflightItems = [
+    { label: 'Fyers Session', ok: config.mode === 'paper' ? true : fyersReady, detail: fyersReady ? 'Connected' : 'Disconnected' },
+    { label: 'Option Chain', ok: config.mode === 'paper' ? true : chainReady, detail: chainReady ? `${config.strikeMode} Live` : 'Preview' },
+    { label: 'Live Consent', ok: config.mode === 'paper' ? true : liveConfirmed, detail: config.mode === 'paper' ? 'Paper Mode' : liveConfirmed ? 'Confirmed' : 'Tick Box' },
+    { label: 'Daily Guard', ok: !dailyLossHit && !dailyProfitHit, detail: `P&L ${formatInr(realizedPnlToday)}` },
+    { label: 'A/D Breadth', ok: breadth ? breadth.bias !== 'NEUTRAL' : true, detail: breadth ? `${breadth.advances}↑ / ${breadth.declines}↓` : 'Loading' },
+  ];
+
   return (
     <div className="space-y-5">
       {/* Header & Mode Strip */}
@@ -1112,9 +1223,9 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
           }`}>
             {latestPoint?.vwap
               ? latestPoint.candle.close > latestPoint.vwap
-                ? 'Close > VWAP'
-                : 'Close < VWAP'
-              : 'Vol = 0 (use Fut proxy)'}
+                ? `Close > VWAP${data?.volumeSource === 'unavailable' ? ' (TWAP)' : ''}`
+                : `Close < VWAP${data?.volumeSource === 'unavailable' ? ' (TWAP)' : ''}`
+              : 'Warming up'}
           </div>
         </div>
 
@@ -1201,48 +1312,208 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
         </div>
       </section>
 
-      {/* Active Signal Evaluation Banner */}
-      <div className={`px-4 py-3 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
-        evaluation.signal === 'BUY_CE' || evaluation.signalStatus === 'ARMED_CE'
-          ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
-          : evaluation.signal === 'BUY_PE' || evaluation.signalStatus === 'ARMED_PE'
-          ? 'bg-red-50 dark:bg-red-950/40 border-red-300 dark:border-red-800 text-red-900 dark:text-red-200'
-          : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
-      }`}>
-        <div className="flex items-center gap-2 min-w-0">
-          <Activity className="w-4 h-4 shrink-0" />
-          <span className="font-mono font-bold whitespace-nowrap">[{evaluation.candleTime} IST]</span>
-          <span className="truncate">{evaluation.reason}</span>
+      {/* Live NIFTY 50 Advance / Decline Breadth + CE/PE Entry Checklist */}
+      <section className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+              Live Market Breadth (NIFTY 50 Advance / Decline)
+            </h2>
+            {breadth && (
+              <span className={`font-mono text-[11px] font-bold px-2 py-0.5 rounded-md ${
+                breadth.bias === 'BULLISH'
+                  ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                  : breadth.bias === 'BEARISH'
+                    ? 'bg-red-100 text-red-800 dark:bg-red-950/60 dark:text-red-300'
+                    : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+              }`}>
+                {breadth.bias} · A/D {breadth.ratio.toFixed(2)}
+              </span>
+            )}
+            <span className="text-[10px] font-mono text-slate-400">
+              {breadth
+                ? `${breadth.source === 'fyers' ? 'Fyers Live' : 'Yahoo Quotes'} · ${breadth.total} stocks · ${breadth.updatedAtIst}`
+                : 'Loading live constituent breadth…'}
+            </span>
+          </div>
+          <button
+            type="button"
+            disabled={breadthLoading}
+            onClick={() => void fetchBreadth()}
+            className="min-h-[30px] inline-flex items-center gap-1 px-2.5 text-[11px] font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3 h-3 ${breadthLoading ? 'animate-spin' : ''}`} />
+            Refresh
+          </button>
         </div>
-        {!activePosition && (
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              disabled={busyOrder}
-              onClick={() => void executeEntry('CE', evaluation.candleTime, `Manual ${config.strikeMode} CE Entry`)}
-              className="min-h-[32px] px-3 text-[11px] font-bold rounded-lg bg-emerald-700 hover:bg-emerald-600 text-white disabled:opacity-50"
-            >
-              Buy {config.strikeMode} CE
-            </button>
-            <button
-              type="button"
-              disabled={busyOrder}
-              onClick={() => void executeEntry('PE', evaluation.candleTime, `Manual ${config.strikeMode} PE Entry`)}
-              className="min-h-[32px] px-3 text-[11px] font-bold rounded-lg bg-red-700 hover:bg-red-600 text-white disabled:opacity-50"
-            >
-              Buy {config.strikeMode} PE
-            </button>
+
+        {breadth && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-center">
+            {/* Advance / Decline Bar */}
+            <div className="lg:col-span-6 space-y-1.5">
+              <div className="flex items-center justify-between text-xs font-mono tabular-nums font-bold">
+                <span className="text-emerald-700 dark:text-emerald-400">
+                  Advances: {breadth.advances} ({breadth.advancePct.toFixed(0)}%)
+                </span>
+                <span className="text-slate-400 text-[10px] font-normal">
+                  Unch: {breadth.unchanged}
+                </span>
+                <span className="text-red-700 dark:text-red-400">
+                  Declines: {breadth.declines} ({(100 - breadth.advancePct - (breadth.unchanged / Math.max(1, breadth.total)) * 100).toFixed(0)}%)
+                </span>
+              </div>
+              <div className="h-3 rounded-full overflow-hidden flex bg-slate-200 dark:bg-slate-800">
+                <div
+                  className="bg-emerald-500 transition-all duration-300"
+                  style={{ width: `${(breadth.advances / Math.max(1, breadth.total)) * 100}%` }}
+                />
+                <div
+                  className="bg-slate-400/60 transition-all duration-300"
+                  style={{ width: `${(breadth.unchanged / Math.max(1, breadth.total)) * 100}%` }}
+                />
+                <div
+                  className="bg-red-500 transition-all duration-300"
+                  style={{ width: `${(breadth.declines / Math.max(1, breadth.total)) * 100}%` }}
+                />
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                <span className="truncate">
+                  Top+: {breadth.topGainers.map((s) => `${s.symbol} +${s.changePct.toFixed(1)}%`).join(' · ')}
+                </span>
+                <span className="truncate">
+                  Top−: {breadth.topLosers.map((s) => `${s.symbol} ${s.changePct.toFixed(1)}%`).join(' · ')}
+                </span>
+              </div>
+            </div>
+
+            {/* CE / PE Entry Checklist */}
+            <div className="lg:col-span-6 grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+              <div className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 ${
+                ceBreadthOk
+                  ? 'bg-emerald-50/60 dark:bg-emerald-950/25 border-emerald-300 dark:border-emerald-800/70'
+                  : 'bg-red-50/60 dark:bg-red-950/20 border-red-200 dark:border-red-900/60 opacity-85'
+              }`}>
+                <div>
+                  <div className="font-bold text-slate-900 dark:text-white">CE Entry Checklist</div>
+                  <div className="text-[10px] font-mono text-slate-600 dark:text-slate-300">
+                    Needs Adv &gt; Dec ({breadth.advances} vs {breadth.declines})
+                  </div>
+                </div>
+                <span className={`font-mono text-[10px] font-bold px-2 py-1 rounded-md whitespace-nowrap ${
+                  ceBreadthOk
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-red-600 text-white'
+                }`}>
+                  {!breadthFilterOn ? 'FILTER OFF' : breadth.ceSupported ? '✓ SUPPORTED' : '✗ BLOCKED'}
+                </span>
+              </div>
+
+              <div className={`p-2.5 rounded-xl border flex items-center justify-between gap-2 ${
+                peBreadthOk
+                  ? 'bg-emerald-50/60 dark:bg-emerald-950/25 border-emerald-300 dark:border-emerald-800/70'
+                  : 'bg-red-50/60 dark:bg-red-950/20 border-red-200 dark:border-red-900/60 opacity-85'
+              }`}>
+                <div>
+                  <div className="font-bold text-slate-900 dark:text-white">PE Entry Checklist</div>
+                  <div className="text-[10px] font-mono text-slate-600 dark:text-slate-300">
+                    Needs Dec &gt; Adv ({breadth.declines} vs {breadth.advances})
+                  </div>
+                </div>
+                <span className={`font-mono text-[10px] font-bold px-2 py-1 rounded-md whitespace-nowrap ${
+                  peBreadthOk
+                    ? 'bg-emerald-600 text-white'
+                    : 'bg-red-600 text-white'
+                }`}>
+                  {!breadthFilterOn ? 'FILTER OFF' : breadth.peSupported ? '✓ SUPPORTED' : '✗ BLOCKED'}
+                </span>
+              </div>
+            </div>
           </div>
         )}
-      </div>
+      </section>
 
       {/* Parameters + Dual-ST Chart */}
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
-        {/* Configurable Parameters Panel */}
-        <section className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
-          <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-            Strategy &amp; Risk Controls
-          </h2>
+        {/* Modern Monday-Morning Auto-Algo Cockpit */}
+        <section className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3.5">
+          <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-100 dark:border-slate-800">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
+                <ShieldCheck className="w-4 h-4 text-blue-600 dark:text-sky-400" />
+                Strategy &amp; Risk Controls
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Set once &amp; hit Start Algo at 09:15 IST
+              </p>
+            </div>
+            <span className={`font-mono text-[10px] font-bold px-2 py-0.5 rounded-md ${
+              isRunning
+                ? config.mode === 'live'
+                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                  : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+            }`}>
+              {isRunning ? (config.mode === 'live' ? 'LIVE ON' : 'PAPER ON') : 'PAUSED'}
+            </span>
+          </div>
+
+          {/* Pre-Flight Readiness Checklist */}
+          <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+            {preflightItems.map((pf) => (
+              <div
+                key={pf.label}
+                className={`px-2.5 py-1.5 rounded-lg border flex items-center justify-between gap-1.5 ${
+                  pf.ok
+                    ? 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900/50 text-emerald-800 dark:text-emerald-300'
+                    : 'bg-amber-50/60 dark:bg-amber-950/20 border-amber-200 dark:border-amber-900/50 text-amber-800 dark:text-amber-300'
+                }`}
+              >
+                <span className="font-medium truncate">{pf.label}</span>
+                <span className="font-mono text-[10px] font-bold inline-flex items-center gap-0.5 shrink-0">
+                  {pf.ok && <CheckCircle2 className="w-3 h-3" />}
+                  {pf.detail}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          {/* Quick Risk Presets */}
+          <div className="space-y-1">
+            <span className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+              Quick Presets
+            </span>
+            <div className="grid grid-cols-3 gap-1.5 text-[11px] font-mono">
+              {([
+                { label: 'Scalp 15/30', sl: 15, tgt: 30, max: 4, loss: 2600, lock: 4500 },
+                { label: 'Balanced 20/40', sl: 20, tgt: 40, max: 3, loss: 2600, lock: 5200 },
+                { label: 'Trend 25/60', sl: 25, tgt: 60, max: 2, loss: 3250, lock: 7800 },
+              ] as const).map((p) => {
+                const active = config.slPoints === p.sl && config.targetPoints === p.tgt;
+                return (
+                  <button
+                    key={p.label}
+                    type="button"
+                    onClick={() =>
+                      updateConfig({
+                        slPoints: p.sl,
+                        targetPoints: p.tgt,
+                        maxTradesPerDay: p.max,
+                        maxDailyLossInr: p.loss,
+                        dailyProfitLockInr: p.lock,
+                      })
+                    }
+                    className={`min-h-[30px] px-1.5 rounded-lg border font-semibold transition-colors ${
+                      active
+                        ? 'bg-slate-900 text-white border-slate-900 dark:bg-blue-600 dark:border-blue-500'
+                        : 'bg-slate-50 dark:bg-slate-950 border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:border-slate-400'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
 
           <div className="grid grid-cols-2 gap-2.5 text-xs">
             <label className="col-span-2 space-y-1">
@@ -1287,7 +1558,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
             </label>
 
             <label className="space-y-1">
-              <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400">Max Trades/Day ({tradesToday}/{config.maxTradesPerDay})</span>
+              <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400">Max Trades ({tradesToday}/{config.maxTradesPerDay})</span>
               <input
                 type="number"
                 min={1}
@@ -1323,6 +1594,30 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
             </label>
 
             <label className="space-y-1">
+              <span className="text-[10px] font-medium text-red-600 dark:text-red-400">Daily Max Loss (₹)</span>
+              <input
+                type="number"
+                min={0}
+                step={500}
+                value={maxDailyLoss}
+                onChange={(e) => updateConfig({ maxDailyLossInr: Math.max(0, Number(e.target.value) || 0) })}
+                className="w-full min-h-[36px] px-2 rounded-lg border border-red-200 dark:border-red-900/60 bg-white dark:bg-slate-950 font-mono text-xs"
+              />
+            </label>
+
+            <label className="space-y-1">
+              <span className="text-[10px] font-medium text-emerald-600 dark:text-emerald-400">Profit Lock (₹)</span>
+              <input
+                type="number"
+                min={0}
+                step={500}
+                value={dailyProfitLock}
+                onChange={(e) => updateConfig({ dailyProfitLockInr: Math.max(0, Number(e.target.value) || 0) })}
+                className="w-full min-h-[36px] px-2 rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-white dark:bg-slate-950 font-mono text-xs"
+              />
+            </label>
+
+            <label className="space-y-1">
               <span className="text-[10px] font-medium text-slate-500 dark:text-slate-400">Window Start (IST)</span>
               <input
                 type="text"
@@ -1343,7 +1638,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
             </label>
           </div>
 
-          <div className="space-y-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+          <div className="space-y-1.5 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
             <label className="flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"
@@ -1374,12 +1669,31 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
             <label className="flex items-center gap-2 cursor-pointer">
               <input
                 type="checkbox"
+                checked={breadthFilterOn}
+                onChange={(e) => updateConfig({ useBreadthFilter: e.target.checked })}
+                className="w-4 h-4 accent-emerald-600"
+              />
+              <span>Advance / Decline Filter (Block CE/PE mismatch)</span>
+            </label>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input
+                type="checkbox"
                 checked={config.useFuturesProxy}
                 onChange={(e) => updateConfig({ useFuturesProxy: e.target.checked })}
                 className="w-4 h-4 accent-indigo-600"
               />
               <span>Use NIFTY Futures Proxy for VWAP / Volume</span>
             </label>
+          </div>
+
+          {/* Concise Monday Auto-Algo Rule Playbook */}
+          <div className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200/80 dark:border-slate-800 space-y-1 text-[11px] text-slate-600 dark:text-slate-300">
+            <div className="font-bold text-slate-800 dark:text-slate-100 text-[10px] uppercase tracking-wide">
+              Auto-Execution Rules
+            </div>
+            <div><strong className="text-emerald-700 dark:text-emerald-400">Entry:</strong> RSI(4)/WMA(21) cross + Both ST aligned → break armed high (CE) / low (PE)</div>
+            <div><strong className="text-sky-700 dark:text-sky-400">Order:</strong> Fyers <strong>LIMIT</strong> at live quote (0 slippage) with SL &amp; Target</div>
+            <div><strong className="text-red-700 dark:text-red-400">Exit:</strong> SL {config.slPoints} pts · Tgt {config.targetPoints} pts · {config.trailingSlEnabled ? 'Trail SL · ' : ''}ST(12,1) flip · {config.squareOffHm} auto sq-off</div>
           </div>
         </section>
 
@@ -1586,18 +1900,28 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
                       </span>
                     </div>
 
-                    {canEnter && (
-                      <button
-                        type="button"
-                        disabled={busyOrder}
-                        onClick={() => void executeEntry(item.side, item.candleTime, item.reason, item.spotTrigger)}
-                        className={`min-h-[32px] px-3 text-[11px] font-bold rounded-lg text-white whitespace-nowrap disabled:opacity-50 ${
-                          isCe ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-red-600 hover:bg-red-500'
-                        }`}
-                      >
-                        Buy {config.strikeMode} {item.side} · LIMIT ({config.mode === 'live' ? 'Fyers' : 'Paper'})
-                      </button>
-                    )}
+                    {canEnter && (() => {
+                      const mismatch =
+                        breadthFilterOn &&
+                        breadth &&
+                        (isCe ? !breadth.ceSupported : !breadth.peSupported);
+                      return mismatch ? (
+                        <span className="font-mono text-[10px] font-bold px-2.5 py-1 rounded-md bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 whitespace-nowrap">
+                          Breadth Mismatch ({breadth.advances}↑/{breadth.declines}↓) — Blocked
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busyOrder}
+                          onClick={() => void executeEntry(item.side, item.candleTime, item.reason, item.spotTrigger)}
+                          className={`min-h-[32px] px-3 text-[11px] font-bold rounded-lg text-white whitespace-nowrap disabled:opacity-50 ${
+                            isCe ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-red-600 hover:bg-red-500'
+                          }`}
+                        >
+                          Buy {config.strikeMode} {item.side} · LIMIT ({config.mode === 'live' ? 'Fyers' : 'Paper'})
+                        </button>
+                      );
+                    })()}
                   </div>
 
                   <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug">

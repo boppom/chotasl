@@ -16,7 +16,7 @@ function formatInr(n: number): string {
 }
 
 export function NiftyBacktestPanel({ config }: NiftyBacktestPanelProps) {
-  const [timeframe, setTimeframe] = useState<'1y' | '60d_5m'>('1y');
+  const [timeframe, setTimeframe] = useState<'1y' | '60d_5m'>('60d_5m');
   const [includeCharges, setIncludeCharges] = useState(true);
   const [report, setReport] = useState<NiftyBacktestReport | null>(null);
   const [loading, setLoading] = useState(false);
@@ -118,6 +118,17 @@ export function NiftyBacktestPanel({ config }: NiftyBacktestPanelProps) {
           <div className="inline-flex p-0.5 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
             <button
               type="button"
+              onClick={() => setTimeframe('60d_5m')}
+              className={`min-h-[32px] px-2.5 rounded-md font-semibold ${
+                timeframe === '60d_5m'
+                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              60D 5-Min (Exact)
+            </button>
+            <button
+              type="button"
               onClick={() => setTimeframe('1y')}
               className={`min-h-[32px] px-2.5 rounded-md font-semibold ${
                 timeframe === '1y'
@@ -126,17 +137,6 @@ export function NiftyBacktestPanel({ config }: NiftyBacktestPanelProps) {
               }`}
             >
               1 Year (Monthly)
-            </button>
-            <button
-              type="button"
-              onClick={() => setTimeframe('60d_5m')}
-              className={`min-h-[32px] px-2.5 rounded-md font-semibold ${
-                timeframe === '60d_5m'
-                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              60D 5-Min
             </button>
           </div>
 
@@ -268,9 +268,9 @@ export function NiftyBacktestPanel({ config }: NiftyBacktestPanelProps) {
           {report.recentTrades.length > 0 && (
             <div className="space-y-2">
               <h3 className="text-xs font-bold text-slate-700 dark:text-slate-300 uppercase tracking-wide">
-                Recent Backtest Trades (Showing {Math.min(report.recentTrades.length, 25)} of {report.totalTrades})
+                Recent Backtest Trades (Showing {Math.min(report.recentTrades.length, 60)} of {report.totalTrades})
               </h3>
-              <div className="max-h-64 overflow-y-auto overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
+              <div className="max-h-80 overflow-y-auto overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-xl">
                 <table className="w-full text-left text-[11px] font-mono tabular-nums">
                   <thead className="bg-slate-50 dark:bg-slate-950 sticky top-0">
                     <tr className="border-b border-slate-200 dark:border-slate-800 text-[10px] text-slate-500 uppercase">
@@ -284,8 +284,8 @@ export function NiftyBacktestPanel({ config }: NiftyBacktestPanelProps) {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {report.recentTrades.slice(0, 25).map((t) => (
-                      <tr key={t.id}>
+                    {report.recentTrades.slice(0, 60).map((t) => (
+                      <tr key={t.id} className={t.exitReason === 'Target Hit' ? 'bg-emerald-50/40 dark:bg-emerald-950/15' : undefined}>
                         <td className="py-1.5 px-3 whitespace-nowrap">{t.date}</td>
                         <td className="py-1.5 pr-3 whitespace-nowrap">{t.entryTime}→{t.exitTime}</td>
                         <td className={`py-1.5 pr-3 font-bold whitespace-nowrap ${t.side === 'CE' ? 'text-emerald-600 dark:text-emerald-400' : 'text-red-600 dark:text-red-400'}`}>
@@ -296,7 +296,7 @@ export function NiftyBacktestPanel({ config }: NiftyBacktestPanelProps) {
                         <td className={`py-1.5 pr-3 font-bold whitespace-nowrap ${t.netPnl >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-700 dark:text-red-400'}`}>
                           {t.netPnl >= 0 ? '+' : ''}{formatInr(t.netPnl)}
                         </td>
-                        <td className="py-1.5 pr-3 font-sans text-slate-600 dark:text-slate-400 whitespace-nowrap">{t.exitReason}</td>
+                        <td className={`py-1.5 pr-3 font-sans whitespace-nowrap ${t.exitReason === 'Target Hit' ? 'text-emerald-700 dark:text-emerald-400 font-bold' : 'text-slate-600 dark:text-slate-400'}`}>{t.exitReason}</td>
                       </tr>
                     ))}
                   </tbody>

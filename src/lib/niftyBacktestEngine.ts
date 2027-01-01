@@ -273,6 +273,14 @@ export function runNiftyBacktest(
 
     const barMin = hmToMinutes(c.timeHm);
 
+    // Always track RSI(4)/WMA(21) crosses even while a trade is open so we never miss a fresh ST confirmation
+    const hasRsi =
+      curr.rsi4 !== null && curr.rsiWma21 !== null && prev.rsi4 !== null && prev.rsiWma21 !== null;
+    const crossUp = hasRsi && prev.rsi4! <= prev.rsiWma21! && curr.rsi4! > curr.rsiWma21!;
+    const crossDown = hasRsi && prev.rsi4! >= prev.rsiWma21! && curr.rsi4! < curr.rsiWma21!;
+    if (crossUp) recentCrossUpIdx = i;
+    if (crossDown) recentCrossDownIdx = i;
+
     // Manage active position exits
     if (active) {
       active.barsHeld += 1;
@@ -322,14 +330,7 @@ export function runNiftyBacktest(
     }
 
     // Check two-step armed breakout entry on closed bar
-    const hasRsi =
-      curr.rsi4 !== null && curr.rsiWma21 !== null && prev.rsi4 !== null && prev.rsiWma21 !== null;
     if (!hasRsi) continue;
-
-    const crossUp = prev.rsi4! <= prev.rsiWma21! && curr.rsi4! > curr.rsiWma21!;
-    const crossDown = prev.rsi4! >= prev.rsiWma21! && curr.rsi4! < curr.rsiWma21!;
-    if (crossUp) recentCrossUpIdx = i;
-    if (crossDown) recentCrossDownIdx = i;
 
     const bothGreen = curr.st12_1Dir === 1 && curr.st14_2Dir === 1;
     const bothRed = curr.st12_1Dir === -1 && curr.st14_2Dir === -1;
@@ -397,9 +398,9 @@ export function runNiftyBacktest(
     const vwapOkBull = !effVwapFilter || (curr.vwap !== null && c.close > curr.vwap);
     const vwapOkBear = !effVwapFilter || (curr.vwap !== null && c.close < curr.vwap);
     const hasRecentCrossUp =
-      crossUp || (recentCrossUpIdx >= 0 && i - recentCrossUpIdx <= 5 && curr.rsi4! > curr.rsiWma21!);
+      crossUp || (recentCrossUpIdx >= 0 && i - recentCrossUpIdx <= 8 && curr.rsi4! > curr.rsiWma21!);
     const hasRecentCrossDown =
-      crossDown || (recentCrossDownIdx >= 0 && i - recentCrossDownIdx <= 5 && curr.rsi4! < curr.rsiWma21!);
+      crossDown || (recentCrossDownIdx >= 0 && i - recentCrossDownIdx <= 8 && curr.rsi4! < curr.rsiWma21!);
 
     if (bothGreen && vwapOkBull && volOk && (crossUp || (turnedBothGreen && hasRecentCrossUp))) {
       armed = { side: 'CE', triggerSpot: c.high, armedTime: c.timeHm };
@@ -519,6 +520,6 @@ export function runNiftyBacktest(
     maxDrawdownAmt: round2(maxDrawdownAmt),
     monthly,
     equityCurve,
-    recentTrades: [...trades].reverse().slice(0, 60),
+    recentTrades: [...trades].reverse().slice(0, 100),
   };
 }
