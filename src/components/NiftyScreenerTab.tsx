@@ -14,11 +14,13 @@ import {
 import { computeNiftyIndicators, type NiftyCandle } from '../lib/niftyIndicators';
 import {
   DEFAULT_NIFTY_CONFIG,
+  collectNiftySessionAlerts,
   evaluateActiveNiftyExit,
   evaluateLatestNiftyCandle,
   type NiftyActivePosition,
   type NiftyAlgoConfig,
   type NiftyClosedTrade,
+  type NiftyFyersOrderFeedItem,
   type NiftyLogEntry,
   type NiftyMarketPayload,
   type NiftyStrikeMode,
@@ -35,6 +37,7 @@ interface NiftyScreenerTabProps {
 const STORAGE_CONFIG_KEY = 'nifty_dual_st_config_v1';
 const STORAGE_TRADES_KEY = 'nifty_dual_st_trades_v1';
 const STORAGE_LOGS_KEY = 'nifty_dual_st_logs_v1';
+const STORAGE_ORDER_FEED_KEY = 'nifty_dual_st_order_feed_v1';
 
 function nowIstHms(): string {
   return new Intl.DateTimeFormat('en-GB', {
@@ -110,8 +113,24 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
   const [optChartCandles, setOptChartCandles] = useState<NiftyCandle[]>([]);
   const [optChartSource, setOptChartSource] = useState<'fyers' | 'estimated'>('estimated');
   const [optChartLoading, setOptChartLoading] = useState(false);
+  const [liveSpotTick, setLiveSpotTick] = useState<number | null>(null);
+  const [liveOptTick, setLiveOptTick] = useState<number | null>(null);
+  const [lastTickIst, setLastTickIst] = useState<string>('');
+  const [alertFilter, setAlertFilter] = useState<'ALL' | 'TRIGGERED' | 'ARMED'>('ALL');
+  const [orderFeed, setOrderFeed] = useState<NiftyFyersOrderFeedItem[]>(() => {
+    try {
+      const raw = localStorage.getItem(STORAGE_ORDER_FEED_KEY);
+      if (raw) return (JSON.parse(raw) as NiftyFyersOrderFeedItem[]).slice(0, 60);
+    } catch {
+      // Ignore storage error
+    }
+    return [];
+  });
 
+  const spotFormingRef = useRef<NiftyCandle | null>(null);
+  const optFormingRef = useRef<{ symbol: string; candle: NiftyCandle } | null>(null);
   const lastEvaluatedCandleRef = useRef<string>('');
+  const lastAutoTriggeredKeyRef = useRef<string>('');
   const activePosRef = useRef<NiftyActivePosition | null>(null);
   activePosRef.current = activePosition;
 
@@ -146,6 +165,14 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
       // Ignore
     }
   }, [logs]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_ORDER_FEED_KEY, JSON.stringify(orderFeed.slice(0, 60)));
+    } catch {
+      // Ignore
+    }
+  }, [orderFeed]);
 
   const appendLog = useCallback((entry: Omit<NiftyLogEntry, 'id' | 'timeIst'>) => {
     setLogs((prev) => [
@@ -187,12 +214,13 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
 
   useEffect(() => {
     void fetchMarketData();
+    const pollMs = data?.marketOpen ? 10_000 : 30_000;
     const timer = window.setInterval(() => {
       if (typeof document !== 'undefined' && document.hidden) return;
       void fetchMarketData();
-    }, 30_000);
+    }, pollMs);
     return () => window.clearInterval(timer);
-  }, [fetchMarketData]);
+  }, [fetchMarketData, data?.marketOpen]);
 
   // Live option candlestick chart (real Fyers 5m option candles when connected, else estimated from spot candles)
   const activeOptionLeg = optionChartSide === 'CE' ? data?.recommendedCe : data?.recommendedPe;
@@ -255,11 +283,130 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
     fyersStatus?.configured,
   ]);
 
-  // Indicator series strictly computed on closed 5-minute candles
+  // Fast 3-second live LTP polling for real-time Spot + Option charts when Fyers is connected
+  useEffect(() => {
+    if (!fyersStatus?.configured) {
+      setLiveSpotTick(null);
+      setLiveOptTick(null);
+      return;
+    }
+    let cancelled = false;
+    const optSym = activeOptionSymbol && !activeOptionSymbol.includes('PREVIEW') ? activeOptionSymbol : null;
+    const symbols = optSym ? `NSE:NIFTY50-INDEX,${optSym}` : 'NSE:NIFTY50-INDEX';
+    const pollTick = () => {
+      if (cancelled || (typeof document !== 'undefined' && document.hidden)) return;
+      fetch(`/api/nifty/ltp?${new URLSearchParams({ symbols }).toString()}`, {
+        credentials: 'include',
+      })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((j: { ok?: boolean; ltpMap?: Record<string, number> } | null) => {
+          if (cancelled || !j?.ok || !j.ltpMap) return;
+          const sp = j.ltpMap['NSE:NIFTY50-INDEX'];
+          if (typeof sp === 'number' && sp > 0) setLiveSpotTick(sp);
+          if (optSym) {
+            const op = j.ltpMap[optSym];
+            if (typeof op === 'number' && op > 0) setLiveOptTick(op);
+          } else {
+            setLiveOptTick(null);
+          }
+          setLastTickIst(nowIstHms());
+        })
+        .catch(() => {
+          // Retry on next 3s tick
+        });
+    };
+    pollTick();
+    const timer = window.setInterval(pollTick, 3_000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [fyersStatus?.configured, activeOptionSymbol]);
+
+  const effectiveSpotLtp = liveSpotTick ?? data?.spotLtp ?? 0;
+  const effectiveOptLtp =
+    liveOptTick ??
+    activeOptionLtp ??
+    (optChartCandles.length > 0 ? optChartCandles[optChartCandles.length - 1].close : 0);
+
+  // Append a live forming 5m candle strictly for visual chart display (signals stay strictly on closed bars!)
+  const buildWithFormingBar = (
+    closedCandles: NiftyCandle[],
+    ltp: number,
+    prevRef: NiftyCandle | null
+  ): { candles: NiftyCandle[]; forming: NiftyCandle | null } => {
+    if (closedCandles.length === 0 || !data?.marketOpen || ltp <= 0) {
+      return { candles: closedCandles, forming: null };
+    }
+    const last = closedCandles[closedCandles.length - 1];
+    const nowBucket = Math.floor(Date.now() / 1000 / 300) * 300;
+    if (nowBucket <= last.timestamp) {
+      return { candles: closedCandles, forming: null };
+    }
+    const open = prevRef && prevRef.timestamp === nowBucket ? prevRef.open : last.close;
+    const high =
+      prevRef && prevRef.timestamp === nowBucket
+        ? Math.max(prevRef.high, ltp)
+        : Math.max(open, ltp);
+    const low =
+      prevRef && prevRef.timestamp === nowBucket
+        ? Math.min(prevRef.low, ltp)
+        : Math.min(open, ltp);
+    const forming: NiftyCandle = {
+      timestamp: nowBucket,
+      dateStr: new Intl.DateTimeFormat('en-CA', {
+        timeZone: 'Asia/Kolkata',
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit',
+      }).format(new Date(nowBucket * 1000)),
+      timeHm: new Intl.DateTimeFormat('en-GB', {
+        timeZone: 'Asia/Kolkata',
+        hour: '2-digit',
+        minute: '2-digit',
+        hour12: false,
+      }).format(new Date(nowBucket * 1000)),
+      open,
+      high,
+      low,
+      close: ltp,
+      volume: 0,
+    };
+    return { candles: [...closedCandles, forming], forming };
+  };
+
+  // Closed-candle indicator series (strictly used for signal triggers!)
   const indicatorPoints = useMemo(() => {
     if (!data?.candles || data.candles.length === 0) return [];
     return computeNiftyIndicators(data.candles);
   }, [data?.candles]);
+
+  // Display candle + indicator series (includes live forming candle for real-time Spot & Option charts)
+  const spotDisplayCandles = useMemo(() => {
+    const res = buildWithFormingBar(data?.candles ?? [], effectiveSpotLtp, spotFormingRef.current);
+    spotFormingRef.current = res.forming;
+    return res.candles;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [data?.candles, data?.marketOpen, effectiveSpotLtp]);
+
+  const spotDisplayIndicators = useMemo(() => {
+    if (spotDisplayCandles.length === 0) return [];
+    return computeNiftyIndicators(spotDisplayCandles);
+  }, [spotDisplayCandles]);
+
+  const optDisplayCandles = useMemo(() => {
+    const symKey = activeOptionSymbol || optionChartSide;
+    const prev = optFormingRef.current?.symbol === symKey ? optFormingRef.current.candle : null;
+    const res = buildWithFormingBar(optChartCandles, effectiveOptLtp, prev);
+    optFormingRef.current = res.forming ? { symbol: symKey, candle: res.forming } : null;
+    return res.candles;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [optChartCandles, data?.marketOpen, effectiveOptLtp, activeOptionSymbol, optionChartSide]);
+
+  const optDisplayIndicators = useMemo(() => {
+    if (optDisplayCandles.length === 0) return [];
+    return computeNiftyIndicators(optDisplayCandles);
+  }, [optDisplayCandles]);
 
   const latestPoint = indicatorPoints.at(-1) ?? null;
   const prevPoint = indicatorPoints.length >= 2 ? indicatorPoints[indicatorPoints.length - 2] : null;
@@ -279,13 +426,104 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
         indicatorPoints,
         config,
         Boolean(activePosition),
-        tradesToday
+        tradesToday,
+        effectiveSpotLtp || undefined
       ),
-    [indicatorPoints, config, activePosition, tradesToday]
+    [indicatorPoints, config, activePosition, tradesToday, effectiveSpotLtp]
   );
 
+  const optionChartPricesByTime = useMemo(() => {
+    const map: Record<string, number> = {};
+    const targetDate = data?.sessionDate;
+    for (const c of optChartCandles) {
+      if (!targetDate || c.dateStr === targetDate) {
+        map[c.timeHm] = c.close;
+      }
+    }
+    return map;
+  }, [optChartCandles, data?.sessionDate]);
+
+  const optionSlTargetOverlay = useMemo(() => {
+    const qty = Math.max(1, config.lots) * (data?.lotSize || 65);
+    if (activePosition && activePosition.signalType === optionChartSide) {
+      return {
+        entryPrice: activePosition.entryLtp,
+        slPrice: activePosition.slPrice,
+        targetPrice: activePosition.targetPrice,
+        slAmount: Math.max(0, (activePosition.entryLtp - activePosition.slPrice) * activePosition.qty),
+        targetAmount: Math.max(0, (activePosition.targetPrice - activePosition.entryLtp) * activePosition.qty),
+        isActivePosition: true,
+      };
+    }
+    if (effectiveOptLtp > 0) {
+      const slPrice = Math.max(0.05, effectiveOptLtp - config.slPoints);
+      const targetPrice = effectiveOptLtp + config.targetPoints;
+      return {
+        entryPrice: effectiveOptLtp,
+        slPrice,
+        targetPrice,
+        slAmount: Math.max(0, (effectiveOptLtp - slPrice) * qty),
+        targetAmount: Math.max(0, config.targetPoints * qty),
+        isActivePosition: false,
+      };
+    }
+    return null;
+  }, [activePosition, optionChartSide, effectiveOptLtp, config.lots, config.slPoints, config.targetPoints, data?.lotSize]);
+
+  const sessionAlerts = useMemo(() => {
+    const ceLeg =
+      data?.recommendedCe
+        ? optionChartSide === 'CE' && liveOptTick && liveOptTick > 0
+          ? { ...data.recommendedCe, ltp: liveOptTick }
+          : data.recommendedCe
+        : null;
+    const peLeg =
+      data?.recommendedPe
+        ? optionChartSide === 'PE' && liveOptTick && liveOptTick > 0
+          ? { ...data.recommendedPe, ltp: liveOptTick }
+          : data.recommendedPe
+        : null;
+    return collectNiftySessionAlerts(indicatorPoints, config, {
+      lotSize: data?.lotSize || 65,
+      atmStrike: data?.atmStrike ?? null,
+      ceStrike: data?.recommendedCeStrike ?? null,
+      peStrike: data?.recommendedPeStrike ?? null,
+      ceLeg,
+      peLeg,
+      liveSpotLtp: effectiveSpotLtp || null,
+      optionChartSide,
+      optionChartPricesByTime,
+      optionChartIsLive: optChartSource === 'fyers',
+    });
+  }, [
+    indicatorPoints,
+    config,
+    data?.lotSize,
+    data?.atmStrike,
+    data?.recommendedCeStrike,
+    data?.recommendedPeStrike,
+    data?.recommendedCe,
+    data?.recommendedPe,
+    optionChartSide,
+    liveOptTick,
+    effectiveSpotLtp,
+    optionChartPricesByTime,
+    optChartSource,
+  ]);
+
+  const triggeredCount = sessionAlerts.filter((a) => a.status === 'TRIGGERED').length;
+  const armedCount = sessionAlerts.filter((a) => a.status === 'ARMED').length;
+  const alertFeedQty = Math.max(1, config.lots) * (data?.lotSize || 65);
+  const newestActionableAlertId =
+    sessionAlerts.find((a) => a.status === 'TRIGGERED' || a.status === 'ARMED')?.id ?? null;
+
   const executeEntry = useCallback(
-    async (signalType: 'CE' | 'PE', candleTime: string, reason: string) => {
+    async (
+      signalType: 'CE' | 'PE',
+      candleTime: string,
+      reason: string,
+      spotTrigger?: number
+    ) => {
       if (!data || busyOrder || activePosRef.current) return;
       const leg = signalType === 'CE' ? data.recommendedCe : data.recommendedPe;
       const atmFallback = data.atmStrike ?? Math.round((data.spotLtp || 0) / 50) * 50;
@@ -296,16 +534,47 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
       const symbol =
         leg?.symbol ||
         `NSE:NIFTY_PREVIEW_${selectedStrike}${signalType}`;
-      const entryLtp = leg && leg.ltp > 0 ? leg.ltp : 150;
+      const liveMatchTick =
+        optionChartSide === signalType && liveOptTick && liveOptTick > 0 ? liveOptTick : 0;
+      const entryLtp =
+        liveMatchTick > 0
+          ? liveMatchTick
+          : leg && leg.ltp > 0
+            ? leg.ltp
+            : 118;
       const lotSize = data.lotSize || 65;
       const qty = Math.max(1, config.lots) * lotSize;
+      const slEst = Number(Math.max(0.05, entryLtp - config.slPoints).toFixed(2));
+      const tgtEst = Number((entryLtp + config.targetPoints).toFixed(2));
+      const submittedAtFallback = `${data.sessionDate} ${nowIstHms()} IST`;
 
       if (config.mode === 'live' && (!fyersStatus?.configured || !liveConfirmed || !leg?.symbol)) {
-        appendLog({
-          candleTime,
-          action: 'ERROR',
-          message: 'Blocked live entry: ensure Fyers is connected, live confirmation is checked, and option chain resolved.',
-        });
+        const msg = 'Blocked live entry: ensure Fyers is connected, live confirmation is checked, and option chain resolved.';
+        const entryItem: NiftyFyersOrderFeedItem = {
+            id: `OF-${Date.now().toString(36)}`,
+            brokerOrderId: 'BLOCKED',
+            mode: 'live',
+            orderType: 'LIMIT',
+            side: 'BUY',
+            signalType,
+            optionSymbol: symbol,
+            strike: selectedStrike,
+            qty,
+            lots: config.lots,
+            limitPrice: entryLtp,
+            fillPrice: 0,
+            slippagePts: 0,
+            spotTrigger,
+            slPrice: slEst,
+            targetPrice: tgtEst,
+            capitalRequired: Number((entryLtp * qty).toFixed(2)),
+            status: 'REJECTED',
+            submittedAtIst: submittedAtFallback,
+            candleTime,
+            message: msg,
+        };
+        setOrderFeed((prev) => [entryItem, ...prev].slice(0, 60));
+        appendLog({ candleTime, action: 'ERROR', message: msg });
         setIsRunning(false);
         return;
       }
@@ -318,6 +587,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             mode: config.mode,
+            orderType: 'LIMIT', // Zero-slippage direct LIMIT order at live quote LTP
             side: 'BUY',
             symbol,
             qty,
@@ -329,21 +599,51 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
         });
         const json = (await resp.json()) as {
           ok?: boolean;
+          orderType?: 'LIMIT' | 'MARKET';
           brokerOrderId?: string;
+          limitPrice?: number;
           fillPrice?: number;
+          slippagePts?: number;
+          brokerStatus?: 'SUBMITTED' | 'FILLED' | 'REJECTED' | 'SIMULATED';
+          submittedAtIst?: string;
           message?: string;
           error?: string;
         };
+        const orderLimit = Number(json.limitPrice) > 0 ? Number(json.limitPrice) : entryLtp;
+        const tsIst = json.submittedAtIst || submittedAtFallback;
+
         if (!resp.ok || !json.ok) {
-          appendLog({
-            candleTime,
-            action: 'ERROR',
-            message: json.error || `Order failed (HTTP ${resp.status}).`,
-          });
+          const errMsg = json.error || `Order failed (HTTP ${resp.status}).`;
+          const rejItem: NiftyFyersOrderFeedItem = {
+              id: `OF-${Date.now().toString(36)}`,
+              brokerOrderId: json.brokerOrderId || 'REJECTED',
+              mode: config.mode,
+              orderType: json.orderType || 'LIMIT',
+              side: 'BUY',
+              signalType,
+              optionSymbol: symbol,
+              strike: selectedStrike,
+              qty,
+              lots: config.lots,
+              limitPrice: orderLimit,
+              fillPrice: 0,
+              slippagePts: 0,
+              spotTrigger,
+              slPrice: slEst,
+              targetPrice: tgtEst,
+              capitalRequired: Number((orderLimit * qty).toFixed(2)),
+              status: 'REJECTED',
+              submittedAtIst: tsIst,
+              candleTime,
+              message: errMsg,
+          };
+          setOrderFeed((prev) => [rejItem, ...prev].slice(0, 60));
+          appendLog({ candleTime, action: 'ERROR', message: errMsg });
           if (config.mode === 'live') setIsRunning(false);
           return;
         }
-        const fill = Number(json.fillPrice) > 0 ? Number(json.fillPrice) : entryLtp;
+
+        const fill = Number(json.fillPrice) > 0 ? Number(json.fillPrice) : orderLimit;
         const pos: NiftyActivePosition = {
           id: `NP-${Date.now().toString(36).toUpperCase()}`,
           mode: config.mode,
@@ -354,7 +654,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
           lots: config.lots,
           lotSize,
           qty,
-          entryTimeIst: `${data.sessionDate} ${nowIstHms()} IST`,
+          entryTimeIst: tsIst,
           entryCandleTime: candleTime,
           entryLtp: fill,
           currentLtp: fill,
@@ -364,10 +664,34 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
           brokerOrderId: json.brokerOrderId,
         };
         setActivePosition(pos);
+        const okItem: NiftyFyersOrderFeedItem = {
+            id: `OF-${Date.now().toString(36)}`,
+            brokerOrderId: json.brokerOrderId || 'OK',
+            mode: config.mode,
+            orderType: json.orderType || 'LIMIT',
+            side: 'BUY',
+            signalType,
+            optionSymbol: symbol,
+            strike: selectedStrike,
+            qty,
+            lots: config.lots,
+            limitPrice: orderLimit,
+            fillPrice: fill,
+            slippagePts: Number(json.slippagePts ?? 0),
+            spotTrigger,
+            slPrice: pos.slPrice,
+            targetPrice: pos.targetPrice,
+            capitalRequired: Number((fill * qty).toFixed(2)),
+            status: json.brokerStatus || (config.mode === 'live' ? 'SUBMITTED' : 'SIMULATED'),
+            submittedAtIst: tsIst,
+            candleTime,
+            message: json.message || `${config.mode.toUpperCase()} LIMIT BUY @ ₹${fill.toFixed(2)}`,
+        };
+        setOrderFeed((prev) => [okItem, ...prev].slice(0, 60));
         appendLog({
           candleTime,
           action: signalType === 'CE' ? 'BUY_CE' : 'BUY_PE',
-          message: `${config.mode.toUpperCase()} BUY ${symbol} (${qty} qty) @ ₹${fill.toFixed(2)} · SL ₹${pos.slPrice.toFixed(2)} · Tgt ₹${pos.targetPrice.toFixed(2)} — ${reason}`,
+          message: `${config.mode.toUpperCase()} LIMIT BUY ${symbol} (${qty} qty) @ ₹${fill.toFixed(2)} (0 slippage · ID: ${json.brokerOrderId || 'OK'}) · SL ₹${pos.slPrice.toFixed(2)} · Tgt ₹${pos.targetPrice.toFixed(2)} — ${reason}`,
         });
       } catch {
         appendLog({ candleTime, action: 'ERROR', message: 'Network error placing NIFTY order.' });
@@ -375,7 +699,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
         setBusyOrder(false);
       }
     },
-    [data, busyOrder, config, fyersStatus?.configured, liveConfirmed, appendLog]
+    [data, busyOrder, config, fyersStatus?.configured, liveConfirmed, optionChartSide, liveOptTick, appendLog]
   );
 
   const executeExit = useCallback(
@@ -383,6 +707,10 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
       if (busyOrder) return;
       setBusyOrder(true);
       try {
+        let brokerOrderId = `NSIM-X-${Math.floor(10000 + Math.random() * 89999)}`;
+        let submittedAtIst = `${data?.sessionDate ?? ''} ${nowIstHms()} IST`.trim();
+        let brokerStatus: NiftyFyersOrderFeedItem['status'] = 'SIMULATED';
+
         if (pos.mode === 'live') {
           const resp = await fetch('/api/nifty/order', {
             method: 'POST',
@@ -390,6 +718,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               mode: 'live',
+              orderType: 'MARKET',
               side: 'SELL',
               symbol: pos.optionSymbol,
               qty: pos.qty,
@@ -397,7 +726,12 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
               confirmLive: true,
             }),
           });
-          const json = (await resp.json()) as { ok?: boolean; error?: string };
+          const json = (await resp.json()) as {
+            ok?: boolean;
+            brokerOrderId?: string;
+            submittedAtIst?: string;
+            error?: string;
+          };
           if (!resp.ok || !json.ok) {
             appendLog({
               candleTime: nowIstHm(),
@@ -406,6 +740,9 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
             });
             return;
           }
+          brokerOrderId = json.brokerOrderId || brokerOrderId;
+          submittedAtIst = json.submittedAtIst || submittedAtIst;
+          brokerStatus = 'SUBMITTED';
         }
         const pnlPoints = Number((exitLtp - pos.entryLtp).toFixed(2));
         const pnlRupees = Number((pnlPoints * pos.qty).toFixed(0));
@@ -417,7 +754,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
           strike: pos.strike,
           qty: pos.qty,
           entryTimeIst: pos.entryTimeIst,
-          exitTimeIst: `${data?.sessionDate ?? ''} ${nowIstHms()} IST`.trim(),
+          exitTimeIst: submittedAtIst,
           entryLtp: pos.entryLtp,
           exitLtp,
           pnlPoints,
@@ -425,6 +762,29 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
           exitReason: reason,
         };
         setClosedTrades((prev) => [closed, ...prev].slice(0, 40));
+        const exitItem: NiftyFyersOrderFeedItem = {
+            id: `OF-X-${Date.now().toString(36)}`,
+            brokerOrderId,
+            mode: pos.mode,
+            orderType: pos.mode === 'live' ? 'MARKET' : 'LIMIT',
+            side: 'SELL',
+            signalType: pos.signalType,
+            optionSymbol: pos.optionSymbol,
+            strike: pos.strike,
+            qty: pos.qty,
+            lots: pos.lots,
+            limitPrice: exitLtp,
+            fillPrice: exitLtp,
+            slippagePts: 0,
+            slPrice: pos.slPrice,
+            targetPrice: pos.targetPrice,
+            capitalRequired: Number((exitLtp * pos.qty).toFixed(2)),
+            status: brokerStatus,
+            submittedAtIst,
+            candleTime: nowIstHm(),
+            message: `EXIT (${reason}) · P&L ${pnlPoints >= 0 ? '+' : ''}${pnlPoints} pts (${formatInr(pnlRupees)})`,
+        };
+        setOrderFeed((prev) => [exitItem, ...prev].slice(0, 60));
         setActivePosition(null);
         appendLog({
           candleTime: nowIstHm(),
@@ -518,11 +878,16 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
 
     if (evaluation.signal === 'BUY_CE' || evaluation.signal === 'BUY_PE') {
       if (isRunning && (config.mode === 'paper' || data.marketOpen)) {
-        void executeEntry(
-          evaluation.signal === 'BUY_CE' ? 'CE' : 'PE',
-          evaluation.candleTime,
-          evaluation.reason
-        );
+        const triggerKey = `${evaluation.signal}-${evaluation.armedSetup?.candleTime ?? evaluation.candleTime}`;
+        if (lastAutoTriggeredKeyRef.current !== triggerKey) {
+          lastAutoTriggeredKeyRef.current = triggerKey;
+          void executeEntry(
+            evaluation.signal === 'BUY_CE' ? 'CE' : 'PE',
+            evaluation.candleTime,
+            evaluation.reason,
+            evaluation.armedSetup?.triggerPrice
+          );
+        }
       } else {
         appendLog({
           candleTime: evaluation.candleTime,
@@ -530,6 +895,12 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
           message: `${evaluation.reason}${isRunning ? ' (market closed — alert only)' : ' (algo paused — alert only)'}`,
         });
       }
+    } else if (evaluation.signalStatus === 'ARMED_CE' || evaluation.signalStatus === 'ARMED_PE') {
+      appendLog({
+        candleTime: evaluation.candleTime,
+        action: 'INFO',
+        message: evaluation.reason,
+      });
     } else {
       appendLog({
         candleTime: evaluation.candleTime,
@@ -550,6 +921,21 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
     executeEntry,
     executeExit,
   ]);
+
+  // Real-time Armed CE/PE breakout trigger on 3s live tick (pushes zero-slippage LIMIT order immediately to Fyers when Running)
+  useEffect(() => {
+    if (!isRunning || activePosition || !data?.marketOpen || !effectiveSpotLtp) return;
+    if (evaluation.signal !== 'BUY_CE' && evaluation.signal !== 'BUY_PE') return;
+    const triggerKey = `${evaluation.signal}-${evaluation.armedSetup?.candleTime ?? evaluation.candleTime}`;
+    if (lastAutoTriggeredKeyRef.current === triggerKey) return;
+    lastAutoTriggeredKeyRef.current = triggerKey;
+    void executeEntry(
+      evaluation.signal === 'BUY_CE' ? 'CE' : 'PE',
+      evaluation.candleTime,
+      evaluation.reason,
+      evaluation.armedSetup?.triggerPrice
+    );
+  }, [isRunning, activePosition, data?.marketOpen, effectiveSpotLtp, evaluation, executeEntry]);
 
   const handleToggleRun = () => {
     if (isRunning) {
@@ -578,6 +964,16 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
 
   const livePnlPts = activePosition ? activePosition.currentLtp - activePosition.entryLtp : 0;
   const livePnlInr = activePosition ? livePnlPts * activePosition.qty : 0;
+  const activeCapital = activePosition ? activePosition.entryLtp * activePosition.qty : 0;
+  const livePnlPct = activeCapital > 0 ? (livePnlInr / activeCapital) * 100 : 0;
+  const activeSlInr = activePosition
+    ? (activePosition.slPrice - activePosition.entryLtp) * activePosition.qty
+    : 0;
+  const activeSlPct = activeCapital > 0 ? (activeSlInr / activeCapital) * 100 : 0;
+  const activeTargetInr = activePosition
+    ? (activePosition.targetPrice - activePosition.entryLtp) * activePosition.qty
+    : 0;
+  const activeTargetPct = activeCapital > 0 ? (activeTargetInr / activeCapital) * 100 : 0;
   const st12Dir = latestPoint?.st12_1Dir ?? null;
   const st14Dir = latestPoint?.st14_2Dir ?? null;
   const rsiDiff =
@@ -807,9 +1203,9 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
 
       {/* Active Signal Evaluation Banner */}
       <div className={`px-4 py-3 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 ${
-        evaluation.signal === 'BUY_CE'
+        evaluation.signal === 'BUY_CE' || evaluation.signalStatus === 'ARMED_CE'
           ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
-          : evaluation.signal === 'BUY_PE'
+          : evaluation.signal === 'BUY_PE' || evaluation.signalStatus === 'ARMED_PE'
           ? 'bg-red-50 dark:bg-red-950/40 border-red-300 dark:border-red-800 text-red-900 dark:text-red-200'
           : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300'
       }`}>
@@ -991,13 +1387,25 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
         <section className="xl:col-span-2 p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
           <NiftyCandleChart
             title="NIFTY 50 Spot (5m Candles)"
-            subtitle="Dual-ST (12,1 & 14,2) + VWAP"
+            subtitle={`VWAP + Dual-ST + RSI(4)/WMA(21)${lastTickIst ? ` · Tick ${lastTickIst}` : ''}`}
             badgeText={data?.source === 'fyers' ? 'Fyers Live' : 'Yahoo ^NSEI'}
             badgeTone={data?.source === 'fyers' ? 'live' : 'estimated'}
-            candles={data?.candles ?? []}
-            indicators={indicatorPoints}
+            isLive={Boolean(data?.marketOpen)}
+            livePrice={effectiveSpotLtp || null}
+            candles={spotDisplayCandles}
+            indicators={spotDisplayIndicators}
+            armedSetup={
+              evaluation.armedSetup
+                ? {
+                    side: evaluation.armedSetup.side,
+                    triggerPrice: evaluation.armedSetup.triggerPrice,
+                    candleTime: evaluation.armedSetup.candleTime,
+                  }
+                : null
+            }
             showOverlays
-            height={295}
+            showRsiPane
+            height={285}
           />
         </section>
       </div>
@@ -1012,6 +1420,9 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
             <span className="font-mono text-slate-500 dark:text-slate-400">
               {activeOptionSymbol ??
                 `NIFTY ${optionChartSide === 'CE' ? (data?.recommendedCeStrike ?? '—') : (data?.recommendedPeStrike ?? '—')} ${optionChartSide}`}
+            </span>
+            <span className="text-[11px] font-mono text-slate-400">
+              VWAP + Dual-ST + RSI(4)/WMA(21)
             </span>
             {optChartLoading && (
               <span className="text-[11px] font-mono text-slate-400">Loading…</span>
@@ -1029,7 +1440,11 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
               }`}
             >
               CE {data?.recommendedCeStrike ?? ''}
-              {data?.recommendedCe ? ` · ₹${data.recommendedCe.ltp.toFixed(1)}` : ''}
+              {optionChartSide === 'CE' && liveOptTick
+                ? ` · ₹${liveOptTick.toFixed(1)}`
+                : data?.recommendedCe
+                ? ` · ₹${data.recommendedCe.ltp.toFixed(1)}`
+                : ''}
             </button>
             <button
               type="button"
@@ -1041,7 +1456,11 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
               }`}
             >
               PE {data?.recommendedPeStrike ?? ''}
-              {data?.recommendedPe ? ` · ₹${data.recommendedPe.ltp.toFixed(1)}` : ''}
+              {optionChartSide === 'PE' && liveOptTick
+                ? ` · ₹${liveOptTick.toFixed(1)}`
+                : data?.recommendedPe
+                ? ` · ₹${data.recommendedPe.ltp.toFixed(1)}`
+                : ''}
             </button>
           </div>
         </div>
@@ -1052,15 +1471,190 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
               ? `${activeOptionSymbol} (5m Candles)`
               : `NIFTY ${optionChartSide === 'CE' ? (data?.recommendedCeStrike ?? '') : (data?.recommendedPeStrike ?? '')} ${optionChartSide} (5m Candles)`
           }
+          subtitle={lastTickIst ? `Tick ${lastTickIst}` : undefined}
           badgeText={
             optChartSource === 'fyers'
               ? 'Fyers Live Option Candles'
               : 'Est. Option Candles · Connect Fyers for Live'
           }
           badgeTone={optChartSource === 'fyers' ? 'live' : 'estimated'}
-          candles={optChartCandles}
-          height={235}
+          isLive={Boolean(data?.marketOpen) && optChartSource === 'fyers'}
+          livePrice={effectiveOptLtp || null}
+          slTargetOverlay={optionSlTargetOverlay}
+          candles={optDisplayCandles}
+          indicators={optDisplayIndicators}
+          showOverlays
+          showRsiPane
+          height={265}
         />
+      </section>
+
+      {/* Trade Trigger Alert Feed */}
+      <section className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              <Activity className="w-4 h-4 text-blue-600 dark:text-sky-400" />
+              Trade Trigger Alert Feed
+              <span className="font-mono text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                {triggeredCount} triggered · {armedCount} armed
+              </span>
+            </h2>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+              All session alerts (newest first) · {config.strikeMode} · {config.lots}L ({alertFeedQty} qty) · SL {config.slPoints} / Tgt {config.targetPoints} pts
+            </p>
+          </div>
+          <div className="inline-flex p-0.5 rounded-lg bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px] font-mono">
+            {([
+              ['ALL', `All (${sessionAlerts.length})`],
+              ['TRIGGERED', `Triggered (${triggeredCount})`],
+              ['ARMED', `Armed (${armedCount})`],
+            ] as const).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setAlertFilter(key)}
+                className={`px-2.5 py-1 rounded-md font-semibold transition-colors whitespace-nowrap ${
+                  alertFilter === key
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                    : 'text-slate-500 dark:text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {sessionAlerts.filter((a) => alertFilter === 'ALL' || a.status === alertFilter).length === 0 ? (
+          <p className="text-xs text-slate-400 py-5 text-center border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
+            No {alertFilter === 'ALL' ? 'armed or triggered CE/PE' : alertFilter.toLowerCase()} alerts in the latest session yet. Alerts appear here automatically as 5m candles close.
+          </p>
+        ) : (
+          <div className="space-y-2.5 max-h-[520px] overflow-y-auto pr-1">
+            {sessionAlerts
+              .filter((a) => alertFilter === 'ALL' || a.status === alertFilter)
+              .map((item) => {
+              const isCe = item.side === 'CE';
+              const isTriggered = item.status === 'TRIGGERED';
+              const isArmed = item.status === 'ARMED';
+              const isDisarmed = item.status === 'DISARMED';
+              const canEnter =
+                !activePosition &&
+                !isDisarmed &&
+                item.id === newestActionableAlertId;
+
+              const borderClass = isTriggered
+                ? isCe
+                  ? 'border-emerald-400/70 dark:border-emerald-500/50 bg-emerald-50/40 dark:bg-emerald-950/15'
+                  : 'border-red-400/70 dark:border-red-500/50 bg-red-50/40 dark:bg-red-950/15'
+                : isArmed
+                  ? 'border-amber-400/70 dark:border-amber-500/50 bg-amber-50/35 dark:bg-amber-950/15'
+                  : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/40 opacity-75';
+
+              const statusColor = isTriggered
+                ? isCe
+                  ? 'text-emerald-700 dark:text-emerald-400'
+                  : 'text-red-700 dark:text-red-400'
+                : isArmed
+                  ? 'text-amber-700 dark:text-amber-400'
+                  : 'text-slate-500 dark:text-slate-400';
+
+              return (
+                <div
+                  key={item.id}
+                  className={`p-3 rounded-xl border ${borderClass} space-y-2.5`}
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs font-mono">
+                      <span className={`font-bold ${statusColor}`}>
+                        {isTriggered
+                          ? `TRIGGERED BUY ${item.side}`
+                          : isArmed
+                            ? `ARMED ${item.side} — BUY ${isCe ? '>' : '<'} ₹${item.spotTrigger.toFixed(2)}`
+                            : `DISARMED ${item.side}`}
+                      </span>
+                      <span className="font-semibold text-slate-900 dark:text-white">
+                        {item.optionSymbol}
+                      </span>
+                      <span className="text-slate-500 dark:text-slate-400">
+                        {item.candleTime} IST
+                        {item.isLiveBreakout ? ' · Live Tick' : ''}
+                      </span>
+                      <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                        Spot {isCe ? '>' : '<'} ₹{item.spotTrigger.toFixed(2)}
+                      </span>
+                    </div>
+
+                    {canEnter && (
+                      <button
+                        type="button"
+                        disabled={busyOrder}
+                        onClick={() => void executeEntry(item.side, item.candleTime, item.reason, item.spotTrigger)}
+                        className={`min-h-[32px] px-3 text-[11px] font-bold rounded-lg text-white whitespace-nowrap disabled:opacity-50 ${
+                          isCe ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-red-600 hover:bg-red-500'
+                        }`}
+                      >
+                        Buy {config.strikeMode} {item.side} · LIMIT ({config.mode === 'live' ? 'Fyers' : 'Paper'})
+                      </button>
+                    )}
+                  </div>
+
+                  <p className="text-[11px] text-slate-600 dark:text-slate-300 leading-snug">
+                    {item.reason}
+                  </p>
+
+                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-200/70 dark:border-slate-800/80 text-xs font-mono tabular-nums">
+                    <div>
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                        Entry Prem {item.isEstimatedPremium ? '(Est.)' : '(Live)'}
+                      </div>
+                      <div className="font-bold text-slate-900 dark:text-white">
+                        ₹{item.entryPremium.toFixed(2)}
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        R:R {item.riskReward}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                        Capital Required
+                      </div>
+                      <div className="font-bold text-slate-900 dark:text-white">
+                        {formatInr(item.capitalRequired)}
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        {item.lots}L × {item.lotSize} ({item.qty} qty)
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                        Stop Loss (₹{item.slPremium.toFixed(2)})
+                      </div>
+                      <div className="font-bold text-red-700 dark:text-red-400">
+                        −{formatInr(item.maxLossAmount)} (−{item.slPct.toFixed(1)}%)
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        −{(item.entryPremium - item.slPremium).toFixed(1)} pts
+                      </div>
+                    </div>
+                    <div>
+                      <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                        Target Profit (₹{item.targetPremium.toFixed(2)})
+                      </div>
+                      <div className="font-bold text-emerald-700 dark:text-emerald-400">
+                        +{formatInr(item.profitAmount)} (+{item.targetPct.toFixed(1)}%)
+                      </div>
+                      <div className="text-[10px] text-slate-500">
+                        +{(item.targetPremium - item.entryPremium).toFixed(1)} pts
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
       </section>
 
       {/* Active Position Card */}
@@ -1087,7 +1681,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
             </button>
           </div>
 
-          <div className="grid grid-cols-2 sm:grid-cols-6 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs font-mono tabular-nums">
+          <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs font-mono tabular-nums">
             <div>
               <div className="text-[10px] text-slate-400">Entry Time</div>
               <div className="font-semibold">{activePosition.entryCandleTime} IST</div>
@@ -1097,26 +1691,121 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
               <div className="font-semibold">₹{activePosition.entryLtp.toFixed(2)}</div>
             </div>
             <div>
+              <div className="text-[10px] text-slate-400">Capital Req</div>
+              <div className="font-semibold">{formatInr(activeCapital)}</div>
+            </div>
+            <div>
               <div className="text-[10px] text-slate-400">Current LTP</div>
               <div className="font-semibold">₹{activePosition.currentLtp.toFixed(2)}</div>
             </div>
             <div>
               <div className="text-[10px] text-slate-400">Live P&amp;L</div>
               <div className={`font-bold ${livePnlInr >= 0 ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-700 dark:text-red-400'}`}>
-                {livePnlPts >= 0 ? '+' : ''}{livePnlPts.toFixed(2)} pts ({formatInr(livePnlInr)})
+                {livePnlPts >= 0 ? '+' : ''}{livePnlPts.toFixed(2)} pts ({formatInr(livePnlInr)} · {livePnlPct >= 0 ? '+' : ''}{livePnlPct.toFixed(1)}%)
               </div>
             </div>
             <div>
               <div className="text-[10px] text-slate-400">SL / Trail SL</div>
-              <div className="font-semibold text-red-700 dark:text-red-400">₹{activePosition.slPrice.toFixed(2)}</div>
+              <div className="font-semibold text-red-700 dark:text-red-400">
+                ₹{activePosition.slPrice.toFixed(2)} ({activeSlInr >= 0 ? '+' : '−'}{formatInr(Math.abs(activeSlInr))} · {activeSlPct >= 0 ? '+' : ''}{activeSlPct.toFixed(1)}%)
+              </div>
             </div>
             <div>
               <div className="text-[10px] text-slate-400">Target</div>
-              <div className="font-semibold text-emerald-700 dark:text-emerald-400">₹{activePosition.targetPrice.toFixed(2)}</div>
+              <div className="font-semibold text-emerald-700 dark:text-emerald-400">
+                ₹{activePosition.targetPrice.toFixed(2)} (+{formatInr(Math.max(0, activeTargetInr))} · +{Math.max(0, activeTargetPct).toFixed(1)}%)
+              </div>
             </div>
           </div>
         </section>
       )}
+
+      {/* Fyers Order Entry Feed */}
+      <section className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
+              Fyers Order Entry Feed ({orderFeed.length})
+            </h2>
+            <p className="text-[11px] text-slate-500 dark:text-slate-400">
+              Direct zero-slippage LIMIT orders pushed on Armed CE/PE triggers with broker order ID &amp; execution details
+            </p>
+          </div>
+          {orderFeed.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setOrderFeed([])}
+              className="inline-flex items-center gap-1 text-[11px] text-slate-500 hover:text-red-600"
+            >
+              <Trash2 className="w-3 h-3" /> Clear
+            </button>
+          )}
+        </div>
+        {orderFeed.length === 0 ? (
+          <p className="text-xs text-slate-400 py-4 text-center border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
+            No orders submitted yet. Triggered Armed CE/PE entries push a LIMIT order directly to Fyers (or Paper) and appear here with full order details.
+          </p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs font-mono tabular-nums">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-slate-800 text-[10px] text-slate-500 uppercase">
+                  <th className="py-2 pr-3">Time</th>
+                  <th className="py-2 pr-3">Order ID</th>
+                  <th className="py-2 pr-3">Status</th>
+                  <th className="py-2 pr-3">Side / Type</th>
+                  <th className="py-2 pr-3">Symbol</th>
+                  <th className="py-2 pr-3">Qty</th>
+                  <th className="py-2 pr-3">Limit Price</th>
+                  <th className="py-2 pr-3">Capital</th>
+                  <th className="py-2 pr-3">SL / Tgt</th>
+                  <th className="py-2">Broker Note</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                {orderFeed.slice(0, 20).map((ord) => {
+                  const statusClass =
+                    ord.status === 'REJECTED'
+                      ? 'text-red-700 dark:text-red-400'
+                      : ord.status === 'SUBMITTED' || ord.status === 'FILLED'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-blue-700 dark:text-sky-400';
+                  return (
+                    <tr key={ord.id}>
+                      <td className="py-2 pr-3 whitespace-nowrap text-slate-500">
+                        {ord.submittedAtIst.split(' ')[1] || ord.candleTime}
+                      </td>
+                      <td className="py-2 pr-3 whitespace-nowrap font-bold text-slate-900 dark:text-white">
+                        {ord.brokerOrderId}
+                      </td>
+                      <td className={`py-2 pr-3 whitespace-nowrap font-bold ${statusClass}`}>
+                        {ord.mode === 'live' ? 'FYERS' : 'PAPER'} · {ord.status}
+                      </td>
+                      <td className={`py-2 pr-3 whitespace-nowrap font-semibold ${ord.side === 'BUY' ? 'text-emerald-700 dark:text-emerald-400' : 'text-red-700 dark:text-red-400'}`}>
+                        {ord.side} {ord.signalType} · {ord.orderType}
+                      </td>
+                      <td className="py-2 pr-3 whitespace-nowrap">{ord.optionSymbol}</td>
+                      <td className="py-2 pr-3 whitespace-nowrap">{ord.qty}</td>
+                      <td className="py-2 pr-3 whitespace-nowrap font-semibold">
+                        ₹{ord.limitPrice.toFixed(2)}
+                      </td>
+                      <td className="py-2 pr-3 whitespace-nowrap">{formatInr(ord.capitalRequired)}</td>
+                      <td className="py-2 pr-3 whitespace-nowrap">
+                        <span className="text-red-600 dark:text-red-400">₹{ord.slPrice.toFixed(1)}</span>
+                        {' / '}
+                        <span className="text-emerald-600 dark:text-emerald-400">₹{ord.targetPrice.toFixed(1)}</span>
+                      </td>
+                      <td className="py-2 text-[11px] text-slate-500 dark:text-slate-400 max-w-[260px] truncate" title={ord.message}>
+                        {ord.message}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
 
       {/* Closed Trades Table */}
       <section className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">

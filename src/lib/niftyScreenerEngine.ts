@@ -129,9 +129,25 @@ export interface NiftyLogEntry {
   message: string;
 }
 
+export interface NiftyArmedSetup {
+  side: 'CE' | 'PE';
+  dateStr: string;
+  candleTime: string;
+  triggerPrice: number; // armed candle high for CE, armed candle low for PE
+  candleHigh: number;
+  candleLow: number;
+  candleClose: number;
+  rsi4: number;
+  rsiWma21: number;
+  triggerKind: 'simultaneous_cross' | 'st_confirm_after_cross';
+  reason: string;
+}
+
 export interface NiftySignalEvaluation {
   signal: 'BUY_CE' | 'BUY_PE' | 'NONE';
+  signalStatus: 'IDLE' | 'ARMED_CE' | 'ARMED_PE' | 'BUY_CE' | 'BUY_PE';
   candleTime: string;
+  armedSetup: NiftyArmedSetup | null;
   checks: {
     vwapOk: boolean;
     st12_1Dir: 1 | -1 | null;
@@ -155,13 +171,20 @@ function hmToMinutes(hm: string): number {
 }
 
 /**
- * Evaluate the latest closed 5-minute candle strictly against all Dual-SuperTrend rules.
+ * Evaluate the latest closed 5-minute candle using the two-step Dual-SuperTrend Armed Breakout rule:
+ * 1) ARM CE: RSI(4)/WMA(21) cross above AND Both ST(12,1) & ST(14,2) are GREEN on a closed 5m candle
+ *    (either on the same bar or ST turning both GREEN within 5 bars of the cross while RSI > WMA).
+ *    Entry level = Armed candle HIGH.
+ * 2) BUY CE: Subsequent closed bar breaks ABOVE armed candle HIGH (or live spot LTP breaks above it)
+ *    while Both ST stay GREEN. Disarms immediately if either ST turns RED.
+ * Exact mirror for BUY PE (RSI cross below + Both ST RED -> buy below armed candle LOW).
  */
 export function evaluateLatestNiftyCandle(
   points: NiftyIndicatorPoint[],
   config: NiftyAlgoConfig,
   hasActivePosition: boolean,
-  tradesToday: number
+  tradesToday: number,
+  liveSpotLtp?: number
 ): NiftySignalEvaluation {
   const emptyChecks = {
     vwapOk: false,
@@ -180,7 +203,9 @@ export function evaluateLatestNiftyCandle(
   if (points.length < 30) {
     return {
       signal: 'NONE',
+      signalStatus: 'IDLE',
       candleTime: points.at(-1)?.candle.timeHm ?? '—',
+      armedSetup: null,
       checks: emptyChecks,
       reason: `Warming up indicators (${points.length}/30 candles available; need ≥200 for full stabilization).`,
     };
@@ -189,40 +214,37 @@ export function evaluateLatestNiftyCandle(
   const curr = points[points.length - 1];
   const prev = points[points.length - 2];
   const c = curr.candle;
+  const sessionDate = c.dateStr;
   const candleMin = hmToMinutes(c.timeHm);
   const startMin = hmToMinutes(config.windowStartHm);
   const endMin = hmToMinutes(config.windowEndHm);
   const inWindow = candleMin >= startMin && candleMin <= endMin;
 
-  const st12 = curr.st12_1Dir;
-  const st14 = curr.st14_2Dir;
-  const hasRsi =
+  const hasAnyVolume = points.slice(-60).some((p) => p.candle.volume > 0);
+  const vwapAvailable = curr.vwap !== null && curr.vwap > 0;
+  const bullVwapOk = !config.useVwapFilter || !vwapAvailable || c.close > curr.vwap!;
+  const bearVwapOk = !config.useVwapFilter || !vwapAvailable || c.close < curr.vwap!;
+  const volAvailable = curr.volSma20 !== null && curr.volSma20 > 0 && c.volume > 0;
+  const volOk = !config.useVolumeFilter || !hasAnyVolume || (volAvailable && c.volume > curr.volSma20!);
+
+  const hasRsiCurr =
     curr.rsi4 !== null &&
     curr.rsiWma21 !== null &&
     prev.rsi4 !== null &&
     prev.rsiWma21 !== null;
-
-  const rsiMomentumUp = hasRsi ? curr.rsi4! > prev.rsi4! : false;
-  const rsiMomentumDown = hasRsi ? curr.rsi4! < prev.rsi4! : false;
-  const freshCrossUp = hasRsi
+  const rsiMomentumUp = hasRsiCurr ? curr.rsi4! > prev.rsi4! : false;
+  const rsiMomentumDown = hasRsiCurr ? curr.rsi4! < prev.rsi4! : false;
+  const freshCrossUp = hasRsiCurr
     ? prev.rsi4! <= prev.rsiWma21! && curr.rsi4! > curr.rsiWma21!
     : false;
-  const freshCrossDown = hasRsi
+  const freshCrossDown = hasRsiCurr
     ? prev.rsi4! >= prev.rsiWma21! && curr.rsi4! < curr.rsiWma21!
     : false;
-  const rsiBullOk = hasRsi
-    ? curr.rsi4! > curr.rsiWma21! && (rsiMomentumUp || freshCrossUp)
-    : false;
-  const rsiBearOk = hasRsi
-    ? curr.rsi4! < curr.rsiWma21! && (rsiMomentumDown || freshCrossDown)
-    : false;
+  const rsiBullOk = hasRsiCurr ? curr.rsi4! > curr.rsiWma21! : false;
+  const rsiBearOk = hasRsiCurr ? curr.rsi4! < curr.rsiWma21! : false;
 
-  const vwapAvailable = curr.vwap !== null && curr.vwap > 0;
-  const bullVwapOk = !config.useVwapFilter || !vwapAvailable || c.close > curr.vwap!;
-  const bearVwapOk = !config.useVwapFilter || !vwapAvailable || c.close < curr.vwap!;
-
-  const volAvailable = curr.volSma20 !== null && curr.volSma20 > 0 && c.volume > 0;
-  const volOk = !config.useVolumeFilter || (volAvailable && c.volume > curr.volSma20!);
+  const st12 = curr.st12_1Dir;
+  const st14 = curr.st14_2Dir;
 
   const checks = {
     vwapOk: st12 === 1 ? bullVwapOk : bearVwapOk,
@@ -241,7 +263,9 @@ export function evaluateLatestNiftyCandle(
   if (hasActivePosition) {
     return {
       signal: 'NONE',
+      signalStatus: 'IDLE',
       candleTime: c.timeHm,
+      armedSetup: null,
       checks,
       reason: 'Active NIFTY trade already open — managing exit rules only.',
     };
@@ -249,7 +273,9 @@ export function evaluateLatestNiftyCandle(
   if (tradesToday >= config.maxTradesPerDay) {
     return {
       signal: 'NONE',
+      signalStatus: 'IDLE',
       candleTime: c.timeHm,
+      armedSetup: null,
       checks,
       reason: `Max trades/day reached (${tradesToday}/${config.maxTradesPerDay}).`,
     };
@@ -257,52 +283,185 @@ export function evaluateLatestNiftyCandle(
   if (!inWindow) {
     return {
       signal: 'NONE',
+      signalStatus: 'IDLE',
       candleTime: c.timeHm,
+      armedSetup: null,
       checks,
       reason: `Outside trading window (${config.windowStartHm}–${config.windowEndHm} IST).`,
     };
   }
 
-  // Bullish CE conditions
-  const bullReasons: string[] = [];
-  if (!bullVwapOk) bullReasons.push('Close ≤ VWAP');
-  if (st12 !== 1) bullReasons.push('ST(12,1) not Bullish');
-  if (st14 !== 1) bullReasons.push('ST(14,2) not Bullish');
-  if (!rsiBullOk) bullReasons.push('RSI(4)/WMA(21) bullish momentum missing');
-  if (!volOk) bullReasons.push(volAvailable ? 'Vol ≤ 20 SMA' : 'No index volume (enable Futures proxy or turn off Vol filter)');
+  // Walk current trading session chronologically to track the exact armed candle & breakout trigger
+  let armed: NiftyArmedSetup | null = null;
+  let lastTrigger: { side: 'CE' | 'PE'; armed: NiftyArmedSetup; barIndex: number } | null = null;
+  let recentCrossUpIdx = -1;
+  let recentCrossDownIdx = -1;
 
-  if (bullReasons.length === 0) {
+  for (let i = Math.max(1, 25); i < points.length; i++) {
+    const p = points[i];
+    const pp = points[i - 1];
+    const bar = p.candle;
+    if (bar.dateStr !== sessionDate) continue;
+
+    const barMin = hmToMinutes(bar.timeHm);
+    const hasRsi =
+      p.rsi4 !== null && p.rsiWma21 !== null && pp.rsi4 !== null && pp.rsiWma21 !== null;
+    if (!hasRsi) continue;
+
+    const crossUp = pp.rsi4! <= pp.rsiWma21! && p.rsi4! > p.rsiWma21!;
+    const crossDown = pp.rsi4! >= pp.rsiWma21! && p.rsi4! < p.rsiWma21!;
+    if (crossUp) recentCrossUpIdx = i;
+    if (crossDown) recentCrossDownIdx = i;
+
+    const bothGreen = p.st12_1Dir === 1 && p.st14_2Dir === 1;
+    const bothRed = p.st12_1Dir === -1 && p.st14_2Dir === -1;
+    const prevBothGreen = pp.st12_1Dir === 1 && pp.st14_2Dir === 1;
+    const prevBothRed = pp.st12_1Dir === -1 && pp.st14_2Dir === -1;
+    const turnedBothGreen = bothGreen && !prevBothGreen;
+    const turnedBothRed = bothRed && !prevBothRed;
+
+    // 1) Check breakout / invalidation of existing armed candle first
+    if (armed) {
+      if (armed.side === 'CE') {
+        if (!bothGreen) {
+          armed = null;
+        } else if (bar.high > armed.candleHigh) {
+          lastTrigger = { side: 'CE', armed, barIndex: i };
+          armed = null;
+        }
+      } else {
+        if (!bothRed) {
+          armed = null;
+        } else if (bar.low < armed.candleLow) {
+          lastTrigger = { side: 'PE', armed, barIndex: i };
+          armed = null;
+        }
+      }
+    }
+
+    if (barMin < startMin || barMin > endMin) continue;
+
+    // 2) Check whether this closed candle arms a fresh CE / PE setup
+    const barVwapAvail = p.vwap !== null && p.vwap > 0;
+    const barBullVwap = !config.useVwapFilter || !barVwapAvail || bar.close > p.vwap!;
+    const barBearVwap = !config.useVwapFilter || !barVwapAvail || bar.close < p.vwap!;
+    const barVolAvail = p.volSma20 !== null && p.volSma20 > 0 && bar.volume > 0;
+    const barVolOk = !config.useVolumeFilter || !hasAnyVolume || (barVolAvail && bar.volume > p.volSma20!);
+
+    const hasRecentCrossUp =
+      crossUp || (recentCrossUpIdx >= 0 && i - recentCrossUpIdx <= 5 && p.rsi4! > p.rsiWma21!);
+    const hasRecentCrossDown =
+      crossDown || (recentCrossDownIdx >= 0 && i - recentCrossDownIdx <= 5 && p.rsi4! < p.rsiWma21!);
+
+    if (bothGreen && barBullVwap && barVolOk && (crossUp || (turnedBothGreen && hasRecentCrossUp))) {
+      const kind = crossUp ? 'simultaneous_cross' : 'st_confirm_after_cross';
+      const volNote = config.useVolumeFilter && !hasAnyVolume ? ' · Vol auto-bypassed (0 vol feed)' : '';
+      armed = {
+        side: 'CE',
+        dateStr: bar.dateStr,
+        candleTime: bar.timeHm,
+        triggerPrice: bar.high,
+        candleHigh: bar.high,
+        candleLow: bar.low,
+        candleClose: bar.close,
+        rsi4: p.rsi4!,
+        rsiWma21: p.rsiWma21!,
+        triggerKind: kind,
+        reason: `ARMED ${config.strikeMode} CE (bar ${bar.timeHm}): ${kind === 'simultaneous_cross' ? 'RSI(4) crossed above WMA(21) with' : 'Both ST turned GREEN after RSI(4)/WMA(21) cross —'} ST(12,1) & ST(14,2) GREEN · Buy above high ₹${bar.high.toFixed(2)}${volNote}.`,
+      };
+    } else if (bothRed && barBearVwap && barVolOk && (crossDown || (turnedBothRed && hasRecentCrossDown))) {
+      const kind = crossDown ? 'simultaneous_cross' : 'st_confirm_after_cross';
+      const volNote = config.useVolumeFilter && !hasAnyVolume ? ' · Vol auto-bypassed (0 vol feed)' : '';
+      armed = {
+        side: 'PE',
+        dateStr: bar.dateStr,
+        candleTime: bar.timeHm,
+        triggerPrice: bar.low,
+        candleHigh: bar.high,
+        candleLow: bar.low,
+        candleClose: bar.close,
+        rsi4: p.rsi4!,
+        rsiWma21: p.rsiWma21!,
+        triggerKind: kind,
+        reason: `ARMED ${config.strikeMode} PE (bar ${bar.timeHm}): ${kind === 'simultaneous_cross' ? 'RSI(4) crossed below WMA(21) with' : 'Both ST turned RED after RSI(4)/WMA(21) cross —'} ST(12,1) & ST(14,2) RED · Buy below low ₹${bar.low.toFixed(2)}${volNote}.`,
+      };
+    }
+  }
+
+  const lastIdx = points.length - 1;
+
+  // Triggered on the latest closed bar!
+  if (lastTrigger && lastTrigger.barIndex === lastIdx) {
+    const isCe = lastTrigger.side === 'CE';
     return {
-      signal: 'BUY_CE',
+      signal: isCe ? 'BUY_CE' : 'BUY_PE',
+      signalStatus: isCe ? 'BUY_CE' : 'BUY_PE',
       candleTime: c.timeHm,
-      checks: { ...checks, vwapOk: bullVwapOk },
-      reason: `BUY ATM CE: Close ${c.close.toFixed(1)} > VWAP${vwapAvailable ? ` ${curr.vwap!.toFixed(1)}` : ' (off)'}, ST(12,1) & ST(14,2) Bullish, RSI(4) ${curr.rsi4!.toFixed(1)} > WMA(21) ${curr.rsiWma21!.toFixed(1)}${freshCrossUp ? ' (fresh cross)' : ' (rising)'}${config.useVolumeFilter ? ', Vol > 20 SMA' : ''}.`,
+      armedSetup: lastTrigger.armed,
+      checks,
+      reason: `BUY ${config.strikeMode} ${lastTrigger.side}: ${isCe ? 'Broke ABOVE' : 'Broke BELOW'} armed bar ${lastTrigger.armed.candleTime} ${isCe ? 'high' : 'low'} ₹${lastTrigger.armed.triggerPrice.toFixed(2)} (bar ${c.timeHm} ${isCe ? 'high' : 'low'} ₹${(isCe ? c.high : c.low).toFixed(2)}) with Both ST ${isCe ? 'GREEN' : 'RED'}.`,
     };
   }
 
-  // Bearish PE conditions
-  const bearReasons: string[] = [];
-  if (!bearVwapOk) bearReasons.push('Close ≥ VWAP');
-  if (st12 !== -1) bearReasons.push('ST(12,1) not Bearish');
-  if (st14 !== -1) bearReasons.push('ST(14,2) not Bearish');
-  if (!rsiBearOk) bearReasons.push('RSI(4)/WMA(21) bearish momentum missing');
-  if (!volOk) bearReasons.push(volAvailable ? 'Vol ≤ 20 SMA' : 'No index volume (enable Futures proxy or turn off Vol filter)');
+  // Triggered live if current spot LTP already crossed the active armed candle high/low!
+  if (armed && liveSpotLtp && liveSpotLtp > 0) {
+    const bothGreenNow = st12 === 1 && st14 === 1;
+    const bothRedNow = st12 === -1 && st14 === -1;
+    if (armed.side === 'CE' && bothGreenNow && liveSpotLtp > armed.candleHigh) {
+      return {
+        signal: 'BUY_CE',
+        signalStatus: 'BUY_CE',
+        candleTime: c.timeHm,
+        armedSetup: armed,
+        checks,
+        reason: `BUY ${config.strikeMode} CE: Live spot ₹${liveSpotLtp.toFixed(2)} broke ABOVE armed bar ${armed.candleTime} high ₹${armed.candleHigh.toFixed(2)} (Both ST GREEN).`,
+      };
+    }
+    if (armed.side === 'PE' && bothRedNow && liveSpotLtp < armed.candleLow) {
+      return {
+        signal: 'BUY_PE',
+        signalStatus: 'BUY_PE',
+        candleTime: c.timeHm,
+        armedSetup: armed,
+        checks,
+        reason: `BUY ${config.strikeMode} PE: Live spot ₹${liveSpotLtp.toFixed(2)} broke BELOW armed bar ${armed.candleTime} low ₹${armed.candleLow.toFixed(2)} (Both ST RED).`,
+      };
+    }
+  }
 
-  if (bearReasons.length === 0) {
+  // Currently armed and waiting for breakout above armed high (CE) / below armed low (PE)
+  if (armed) {
     return {
-      signal: 'BUY_PE',
+      signal: 'NONE',
+      signalStatus: armed.side === 'CE' ? 'ARMED_CE' : 'ARMED_PE',
       candleTime: c.timeHm,
-      checks: { ...checks, vwapOk: bearVwapOk },
-      reason: `BUY ATM PE: Close ${c.close.toFixed(1)} < VWAP${vwapAvailable ? ` ${curr.vwap!.toFixed(1)}` : ' (off)'}, ST(12,1) & ST(14,2) Bearish, RSI(4) ${curr.rsi4!.toFixed(1)} < WMA(21) ${curr.rsiWma21!.toFixed(1)}${freshCrossDown ? ' (fresh cross)' : ' (falling)'}${config.useVolumeFilter ? ', Vol > 20 SMA' : ''}.`,
+      armedSetup: armed,
+      checks,
+      reason: armed.reason,
     };
   }
 
-  const primaryFailed = st12 === 1 ? bullReasons : st12 === -1 ? bearReasons : ['Dual SuperTrend neutral'];
+  // Otherwise explain cleanly why the latest closed bar is waiting
+  const reasons: string[] = [];
+  if (st12 === 1 && st14 === 1) {
+    if (!bullVwapOk) reasons.push('Close ≤ VWAP');
+    if (!volOk) reasons.push('Vol ≤ 20 SMA');
+    if (!freshCrossUp) reasons.push('Waiting for fresh RSI(4) cross above WMA(21)');
+  } else if (st12 === -1 && st14 === -1) {
+    if (!bearVwapOk) reasons.push('Close ≥ VWAP');
+    if (!volOk) reasons.push('Vol ≤ 20 SMA');
+    if (!freshCrossDown) reasons.push('Waiting for fresh RSI(4) cross below WMA(21)');
+  } else {
+    reasons.push(`ST mismatch — ST(12,1) ${st12 === 1 ? 'GREEN' : 'RED'}, ST(14,2) ${st14 === 1 ? 'GREEN' : 'RED'}`);
+  }
+
   return {
     signal: 'NONE',
+    signalStatus: 'IDLE',
     candleTime: c.timeHm,
+    armedSetup: null,
     checks,
-    reason: `Skipped (${st12 === 1 ? 'Bull bias' : 'Bear bias'}): ${primaryFailed.join(' · ')}.`,
+    reason: `Waiting: ${reasons.join(' · ')}.`,
   };
 }
 
@@ -385,3 +544,392 @@ export function evaluateActiveNiftyExit(
     updatedPeakLtp: peakLtp,
   };
 }
+
+export interface NiftyTriggerAlertItem {
+  id: string;
+  status: 'ARMED' | 'TRIGGERED' | 'DISARMED';
+  side: 'CE' | 'PE';
+  candleTime: string;
+  armedCandleTime: string;
+  spotTrigger: number;
+  spotPrice: number;
+  strike: number;
+  optionSymbol: string;
+  lots: number;
+  lotSize: number;
+  qty: number;
+  entryPremium: number;
+  isEstimatedPremium: boolean;
+  capitalRequired: number;
+  slPremium: number;
+  maxLossAmount: number;
+  slPct: number;
+  targetPremium: number;
+  profitAmount: number;
+  targetPct: number;
+  riskReward: string;
+  isLiveBreakout?: boolean;
+  reason: string;
+}
+
+export interface NiftyFyersOrderFeedItem {
+  id: string;
+  brokerOrderId: string;
+  mode: 'live' | 'paper';
+  orderType: 'LIMIT' | 'MARKET';
+  side: 'BUY' | 'SELL';
+  signalType: 'CE' | 'PE';
+  optionSymbol: string;
+  strike: number;
+  qty: number;
+  lots: number;
+  limitPrice: number;
+  fillPrice: number;
+  slippagePts: number;
+  spotTrigger?: number;
+  slPrice: number;
+  targetPrice: number;
+  capitalRequired: number;
+  status: 'SUBMITTED' | 'FILLED' | 'REJECTED' | 'SIMULATED';
+  submittedAtIst: string;
+  candleTime: string;
+  message: string;
+}
+
+export interface NiftySessionAlertMeta {
+  lotSize: number;
+  atmStrike: number | null;
+  ceStrike: number | null;
+  peStrike: number | null;
+  ceLeg: NiftyOptionChainLeg | null;
+  peLeg: NiftyOptionChainLeg | null;
+  liveSpotLtp?: number | null;
+  /** Optional map of HH:MM -> option close price for the currently loaded option chart side */
+  optionChartSide?: 'CE' | 'PE';
+  optionChartPricesByTime?: Record<string, number>;
+  optionChartIsLive?: boolean;
+}
+
+function estimatedWeeklyOptionPremium(strikeMode: NiftyStrikeMode): number {
+  if (strikeMode === 'ATM') return 145;
+  if (strikeMode === 'ITM-1') return 175;
+  return 118; // ATM+1 default
+}
+
+function approxOptionDelta(strikeMode: NiftyStrikeMode): number {
+  if (strikeMode === 'ITM-1') return 0.62;
+  if (strikeMode === 'ATM') return 0.5;
+  return 0.44; // ATM+1
+}
+
+function roundTickLocal(val: number): number {
+  return Math.round(Math.max(0.05, val) * 20) / 20;
+}
+
+function computeAlertTradePlan(
+  side: 'CE' | 'PE',
+  spotPrice: number,
+  candleTime: string,
+  config: NiftyAlgoConfig,
+  meta: NiftySessionAlertMeta
+) {
+  const lotSize = Math.max(1, meta.lotSize || 65);
+  const lots = Math.max(1, config.lots || 1);
+  const qty = lots * lotSize;
+
+  const baseAtm = meta.atmStrike ?? Math.round(spotPrice / 50) * 50;
+  const fallbackStrike =
+    config.strikeMode === 'ATM+1'
+      ? side === 'CE'
+        ? baseAtm + 50
+        : baseAtm - 50
+      : config.strikeMode === 'ITM-1'
+        ? side === 'CE'
+          ? baseAtm - 50
+          : baseAtm + 50
+        : baseAtm;
+
+  const strike =
+    (side === 'CE' ? meta.ceStrike : meta.peStrike) ?? fallbackStrike;
+  const leg = side === 'CE' ? meta.ceLeg : meta.peLeg;
+  const liveLegLtp = leg && leg.ltp > 0 ? leg.ltp : 0;
+  const refSpot =
+    meta.liveSpotLtp && meta.liveSpotLtp > 0 ? meta.liveSpotLtp : spotPrice;
+
+  // 1) If we have an exact option candle price for this side & timestamp, use it directly
+  const candleOptPrice =
+    meta.optionChartSide === side && meta.optionChartPricesByTime
+      ? meta.optionChartPricesByTime[candleTime]
+      : undefined;
+
+  let entryPremium: number;
+  let isEstimatedPremium: boolean;
+  if (candleOptPrice && candleOptPrice > 0) {
+    entryPremium = roundTickLocal(candleOptPrice);
+    isEstimatedPremium = !meta.optionChartIsLive;
+  } else {
+    // 2) Project the option premium at this alert's spot level using directional delta
+    const anchorPrem =
+      liveLegLtp > 0 ? liveLegLtp : estimatedWeeklyOptionPremium(config.strikeMode);
+    const delta = approxOptionDelta(config.strikeMode);
+    const spotDiff = spotPrice - refSpot;
+    const projected = side === 'CE' ? anchorPrem + spotDiff * delta : anchorPrem - spotDiff * delta;
+    entryPremium = roundTickLocal(Math.max(5, projected));
+    isEstimatedPremium = true;
+  }
+
+  const optionSymbol = leg?.symbol || `NIFTY ${strike} ${side} (${config.strikeMode})`;
+
+  const capitalRequired = Number((entryPremium * qty).toFixed(2));
+  const slPts = Math.max(0, config.slPoints || 0);
+  const tgtPts = Math.max(0, config.targetPoints || 0);
+  const slPremium = Number(Math.max(0.05, entryPremium - slPts).toFixed(2));
+  const actualSlPts = Math.max(0, entryPremium - slPremium);
+  const maxLossAmount = Number((actualSlPts * qty).toFixed(2));
+  const slPct = capitalRequired > 0 ? Number(((maxLossAmount / capitalRequired) * 100).toFixed(2)) : 0;
+  const targetPremium = Number((entryPremium + tgtPts).toFixed(2));
+  const profitAmount = Number((tgtPts * qty).toFixed(2));
+  const targetPct = capitalRequired > 0 ? Number(((profitAmount / capitalRequired) * 100).toFixed(2)) : 0;
+  const riskReward = actualSlPts > 0 ? `1:${(tgtPts / actualSlPts).toFixed(1)}` : '—';
+
+  return {
+    strike,
+    optionSymbol,
+    lots,
+    lotSize,
+    qty,
+    entryPremium,
+    isEstimatedPremium,
+    capitalRequired,
+    slPremium,
+    maxLossAmount,
+    slPct,
+    targetPremium,
+    profitAmount,
+    targetPct,
+    riskReward,
+  };
+}
+
+/**
+ * Collect every ARMED / TRIGGERED / DISARMED CE & PE setup from the latest trading session
+ * using the exact same two-step RSI(4)/WMA(21) cross + Both ST Green/Red breakout logic,
+ * enriched with exact Capital Required, Stop Loss (₹ and %), Target Profit (₹ and %), and R:R.
+ * Returns items sorted newest-first.
+ */
+export function collectNiftySessionAlerts(
+  points: NiftyIndicatorPoint[],
+  config: NiftyAlgoConfig,
+  meta: NiftySessionAlertMeta
+): NiftyTriggerAlertItem[] {
+  if (points.length < 30) return [];
+
+  const latest = points[points.length - 1];
+  const sessionDate = latest.candle.dateStr;
+  const startMin = hmToMinutes(config.windowStartHm);
+  const endMin = hmToMinutes(config.windowEndHm);
+  const hasAnyVolume = points.slice(-60).some((p) => p.candle.volume > 0);
+
+  const items: NiftyTriggerAlertItem[] = [];
+  let armed: NiftyArmedSetup | null = null;
+  let recentCrossUpIdx = -1;
+  let recentCrossDownIdx = -1;
+
+  for (let i = Math.max(1, 25); i < points.length; i++) {
+    const p = points[i];
+    const pp = points[i - 1];
+    const bar = p.candle;
+    if (bar.dateStr !== sessionDate) continue;
+
+    const barMin = hmToMinutes(bar.timeHm);
+    const hasRsi =
+      p.rsi4 !== null && p.rsiWma21 !== null && pp.rsi4 !== null && pp.rsiWma21 !== null;
+    if (!hasRsi) continue;
+
+    const crossUp = pp.rsi4! <= pp.rsiWma21! && p.rsi4! > p.rsiWma21!;
+    const crossDown = pp.rsi4! >= pp.rsiWma21! && p.rsi4! < p.rsiWma21!;
+    if (crossUp) recentCrossUpIdx = i;
+    if (crossDown) recentCrossDownIdx = i;
+
+    const bothGreen = p.st12_1Dir === 1 && p.st14_2Dir === 1;
+    const bothRed = p.st12_1Dir === -1 && p.st14_2Dir === -1;
+    const prevBothGreen = pp.st12_1Dir === 1 && pp.st14_2Dir === 1;
+    const prevBothRed = pp.st12_1Dir === -1 && pp.st14_2Dir === -1;
+    const turnedBothGreen = bothGreen && !prevBothGreen;
+    const turnedBothRed = bothRed && !prevBothRed;
+
+    // 1) Check breakout or invalidation of existing armed setup first
+    if (armed) {
+      if (armed.side === 'CE') {
+        if (!bothGreen) {
+          const plan = computeAlertTradePlan('CE', bar.close, bar.timeHm, config, meta);
+          items.push({
+            id: `DISARM-CE-${bar.timeHm}-${armed.candleTime}`,
+            status: 'DISARMED',
+            side: 'CE',
+            candleTime: bar.timeHm,
+            armedCandleTime: armed.candleTime,
+            spotTrigger: armed.candleHigh,
+            spotPrice: bar.close,
+            ...plan,
+            reason: `Disarmed CE setup from ${armed.candleTime} (ST flipped off all-Green before breaking ₹${armed.candleHigh.toFixed(2)}).`,
+          });
+          armed = null;
+        } else if (bar.high > armed.candleHigh) {
+          const plan = computeAlertTradePlan('CE', bar.high, bar.timeHm, config, meta);
+          items.push({
+            id: `TRIG-CE-${bar.timeHm}-${armed.candleTime}`,
+            status: 'TRIGGERED',
+            side: 'CE',
+            candleTime: bar.timeHm,
+            armedCandleTime: armed.candleTime,
+            spotTrigger: armed.candleHigh,
+            spotPrice: bar.high,
+            ...plan,
+            reason: `BUY ${config.strikeMode} CE: Broke ABOVE armed bar ${armed.candleTime} high ₹${armed.candleHigh.toFixed(2)} (bar high ₹${bar.high.toFixed(2)}) with Both ST GREEN.`,
+          });
+          armed = null;
+        }
+      } else {
+        if (!bothRed) {
+          const plan = computeAlertTradePlan('PE', bar.close, bar.timeHm, config, meta);
+          items.push({
+            id: `DISARM-PE-${bar.timeHm}-${armed.candleTime}`,
+            status: 'DISARMED',
+            side: 'PE',
+            candleTime: bar.timeHm,
+            armedCandleTime: armed.candleTime,
+            spotTrigger: armed.candleLow,
+            spotPrice: bar.close,
+            ...plan,
+            reason: `Disarmed PE setup from ${armed.candleTime} (ST flipped off all-Red before breaking ₹${armed.candleLow.toFixed(2)}).`,
+          });
+          armed = null;
+        } else if (bar.low < armed.candleLow) {
+          const plan = computeAlertTradePlan('PE', bar.low, bar.timeHm, config, meta);
+          items.push({
+            id: `TRIG-PE-${bar.timeHm}-${armed.candleTime}`,
+            status: 'TRIGGERED',
+            side: 'PE',
+            candleTime: bar.timeHm,
+            armedCandleTime: armed.candleTime,
+            spotTrigger: armed.candleLow,
+            spotPrice: bar.low,
+            ...plan,
+            reason: `BUY ${config.strikeMode} PE: Broke BELOW armed bar ${armed.candleTime} low ₹${armed.candleLow.toFixed(2)} (bar low ₹${bar.low.toFixed(2)}) with Both ST RED.`,
+          });
+          armed = null;
+        }
+      }
+    }
+
+    if (barMin < startMin || barMin > endMin) continue;
+
+    // 2) Check whether this closed candle arms a fresh CE / PE setup
+    const barVwapAvail = p.vwap !== null && p.vwap > 0;
+    const barBullVwap = !config.useVwapFilter || !barVwapAvail || bar.close > p.vwap!;
+    const barBearVwap = !config.useVwapFilter || !barVwapAvail || bar.close < p.vwap!;
+    const barVolAvail = p.volSma20 !== null && p.volSma20 > 0 && bar.volume > 0;
+    const barVolOk = !config.useVolumeFilter || !hasAnyVolume || (barVolAvail && bar.volume > p.volSma20!);
+
+    const hasRecentCrossUp =
+      crossUp || (recentCrossUpIdx >= 0 && i - recentCrossUpIdx <= 5 && p.rsi4! > p.rsiWma21!);
+    const hasRecentCrossDown =
+      crossDown || (recentCrossDownIdx >= 0 && i - recentCrossDownIdx <= 5 && p.rsi4! < p.rsiWma21!);
+
+    if (bothGreen && barBullVwap && barVolOk && (crossUp || (turnedBothGreen && hasRecentCrossUp))) {
+      const kind = crossUp ? 'simultaneous_cross' : 'st_confirm_after_cross';
+      armed = {
+        side: 'CE',
+        dateStr: bar.dateStr,
+        candleTime: bar.timeHm,
+        triggerPrice: bar.high,
+        candleHigh: bar.high,
+        candleLow: bar.low,
+        candleClose: bar.close,
+        rsi4: p.rsi4!,
+        rsiWma21: p.rsiWma21!,
+        triggerKind: kind,
+        reason: `ARMED ${config.strikeMode} CE: ${kind === 'simultaneous_cross' ? 'RSI(4) crossed above WMA(21) with' : 'Both ST turned GREEN after RSI(4)/WMA(21) cross —'} ST(12,1) & ST(14,2) GREEN · Buy above ₹${bar.high.toFixed(2)}.`,
+      };
+      const plan = computeAlertTradePlan('CE', bar.close, bar.timeHm, config, meta);
+      items.push({
+        id: `ARM-CE-${bar.timeHm}`,
+        status: 'ARMED',
+        side: 'CE',
+        candleTime: bar.timeHm,
+        armedCandleTime: bar.timeHm,
+        spotTrigger: bar.high,
+        spotPrice: bar.close,
+        ...plan,
+        reason: armed.reason,
+      });
+    } else if (bothRed && barBearVwap && barVolOk && (crossDown || (turnedBothRed && hasRecentCrossDown))) {
+      const kind = crossDown ? 'simultaneous_cross' : 'st_confirm_after_cross';
+      armed = {
+        side: 'PE',
+        dateStr: bar.dateStr,
+        candleTime: bar.timeHm,
+        triggerPrice: bar.low,
+        candleHigh: bar.high,
+        candleLow: bar.low,
+        candleClose: bar.close,
+        rsi4: p.rsi4!,
+        rsiWma21: p.rsiWma21!,
+        triggerKind: kind,
+        reason: `ARMED ${config.strikeMode} PE: ${kind === 'simultaneous_cross' ? 'RSI(4) crossed below WMA(21) with' : 'Both ST turned RED after RSI(4)/WMA(21) cross —'} ST(12,1) & ST(14,2) RED · Buy below ₹${bar.low.toFixed(2)}.`,
+      };
+      const plan = computeAlertTradePlan('PE', bar.close, bar.timeHm, config, meta);
+      items.push({
+        id: `ARM-PE-${bar.timeHm}`,
+        status: 'ARMED',
+        side: 'PE',
+        candleTime: bar.timeHm,
+        armedCandleTime: bar.timeHm,
+        spotTrigger: bar.low,
+        spotPrice: bar.close,
+        ...plan,
+        reason: armed.reason,
+      });
+    }
+  }
+
+  // Live spot LTP breakout check on an active armed setup
+  const liveSpot = meta.liveSpotLtp && meta.liveSpotLtp > 0 ? meta.liveSpotLtp : 0;
+  if (armed && liveSpot > 0) {
+    const bothGreenNow = latest.st12_1Dir === 1 && latest.st14_2Dir === 1;
+    const bothRedNow = latest.st12_1Dir === -1 && latest.st14_2Dir === -1;
+    if (armed.side === 'CE' && bothGreenNow && liveSpot > armed.candleHigh) {
+      const plan = computeAlertTradePlan('CE', liveSpot, latest.candle.timeHm, config, meta);
+      items.push({
+        id: `LIVE-TRIG-CE-${armed.candleTime}`,
+        status: 'TRIGGERED',
+        side: 'CE',
+        candleTime: latest.candle.timeHm,
+        armedCandleTime: armed.candleTime,
+        spotTrigger: armed.candleHigh,
+        spotPrice: liveSpot,
+        isLiveBreakout: true,
+        ...plan,
+        reason: `BUY ${config.strikeMode} CE: Live spot ₹${liveSpot.toFixed(2)} broke ABOVE armed bar ${armed.candleTime} high ₹${armed.candleHigh.toFixed(2)} (Both ST GREEN).`,
+      });
+    } else if (armed.side === 'PE' && bothRedNow && liveSpot < armed.candleLow) {
+      const plan = computeAlertTradePlan('PE', liveSpot, latest.candle.timeHm, config, meta);
+      items.push({
+        id: `LIVE-TRIG-PE-${armed.candleTime}`,
+        status: 'TRIGGERED',
+        side: 'PE',
+        candleTime: latest.candle.timeHm,
+        armedCandleTime: armed.candleTime,
+        spotTrigger: armed.candleLow,
+        spotPrice: liveSpot,
+        isLiveBreakout: true,
+        ...plan,
+        reason: `BUY ${config.strikeMode} PE: Live spot ₹${liveSpot.toFixed(2)} broke BELOW armed bar ${armed.candleTime} low ₹${armed.candleLow.toFixed(2)} (Both ST RED).`,
+      });
+    }
+  }
+
+  return items.reverse();
+}
+

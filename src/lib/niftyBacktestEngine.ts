@@ -212,6 +212,14 @@ export function runNiftyBacktest(
     barsHeld: number;
   } | null = null;
 
+  let armed: {
+    side: 'CE' | 'PE';
+    triggerSpot: number;
+    armedTime: string;
+  } | null = null;
+  let recentCrossUpIdx = -1;
+  let recentCrossDownIdx = -1;
+
   let currentDate = '';
   let tradesToday = 0;
 
@@ -258,6 +266,9 @@ export function runNiftyBacktest(
       }
       currentDate = c.dateStr;
       tradesToday = 0;
+      armed = null;
+      recentCrossUpIdx = -1;
+      recentCrossDownIdx = -1;
     }
 
     const barMin = hmToMinutes(c.timeHm);
@@ -310,46 +321,90 @@ export function runNiftyBacktest(
       continue;
     }
 
-    // Check fresh entry conditions on closed bar
-    if (tradesToday >= options.maxTradesPerDay) continue;
-    if (barMin < startMin || barMin > endMin) continue;
-
+    // Check two-step armed breakout entry on closed bar
     const hasRsi =
       curr.rsi4 !== null && curr.rsiWma21 !== null && prev.rsi4 !== null && prev.rsiWma21 !== null;
     if (!hasRsi) continue;
 
-    const st12 = curr.st12_1Dir;
-    const st14 = curr.st14_2Dir;
-    const rsiUp = curr.rsi4! > prev.rsi4!;
-    const rsiDown = curr.rsi4! < prev.rsi4!;
     const crossUp = prev.rsi4! <= prev.rsiWma21! && curr.rsi4! > curr.rsiWma21!;
     const crossDown = prev.rsi4! >= prev.rsiWma21! && curr.rsi4! < curr.rsiWma21!;
+    if (crossUp) recentCrossUpIdx = i;
+    if (crossDown) recentCrossDownIdx = i;
+
+    const bothGreen = curr.st12_1Dir === 1 && curr.st14_2Dir === 1;
+    const bothRed = curr.st12_1Dir === -1 && curr.st14_2Dir === -1;
+    const prevBothGreen = prev.st12_1Dir === 1 && prev.st14_2Dir === 1;
+    const prevBothRed = prev.st12_1Dir === -1 && prev.st14_2Dir === -1;
+    const turnedBothGreen = bothGreen && !prevBothGreen;
+    const turnedBothRed = bothRed && !prevBothRed;
+
+    // 1) Check breakout or invalidation of currently armed candle
+    if (armed) {
+      if (armed.side === 'CE') {
+        if (!bothGreen) {
+          armed = null;
+        } else if (c.high > armed.triggerSpot && tradesToday < options.maxTradesPerDay && barMin >= startMin && barMin <= endMin) {
+          const entrySpot = Math.max(c.open, armed.triggerSpot);
+          const { strike, delta, basePremium } = resolveStrike(entrySpot, 'CE', options.strikeMode);
+          active = {
+            side: 'CE',
+            strike,
+            delta,
+            entryDate: c.dateStr,
+            entryTime: c.timeHm,
+            entrySpot,
+            entryOpt: basePremium,
+            peakOpt: basePremium,
+            slOpt: Math.max(1, basePremium - options.slPoints),
+            targetOpt: basePremium + options.targetPoints,
+            barsHeld: 0,
+          };
+          tradesToday += 1;
+          armed = null;
+          continue;
+        }
+      } else {
+        if (!bothRed) {
+          armed = null;
+        } else if (c.low < armed.triggerSpot && tradesToday < options.maxTradesPerDay && barMin >= startMin && barMin <= endMin) {
+          const entrySpot = Math.min(c.open, armed.triggerSpot);
+          const { strike, delta, basePremium } = resolveStrike(entrySpot, 'PE', options.strikeMode);
+          active = {
+            side: 'PE',
+            strike,
+            delta,
+            entryDate: c.dateStr,
+            entryTime: c.timeHm,
+            entrySpot,
+            entryOpt: basePremium,
+            peakOpt: basePremium,
+            slOpt: Math.max(1, basePremium - options.slPoints),
+            targetOpt: basePremium + options.targetPoints,
+            barsHeld: 0,
+          };
+          tradesToday += 1;
+          armed = null;
+          continue;
+        }
+      }
+    }
+
+    if (tradesToday >= options.maxTradesPerDay) continue;
+    if (barMin < startMin || barMin > endMin) continue;
+
+    // 2) Arm fresh CE / PE setup on closed candle
     const volOk = !effVolFilter || (curr.volSma20 !== null && c.volume > curr.volSma20);
     const vwapOkBull = !effVwapFilter || (curr.vwap !== null && c.close > curr.vwap);
     const vwapOkBear = !effVwapFilter || (curr.vwap !== null && c.close < curr.vwap);
+    const hasRecentCrossUp =
+      crossUp || (recentCrossUpIdx >= 0 && i - recentCrossUpIdx <= 5 && curr.rsi4! > curr.rsiWma21!);
+    const hasRecentCrossDown =
+      crossDown || (recentCrossDownIdx >= 0 && i - recentCrossDownIdx <= 5 && curr.rsi4! < curr.rsiWma21!);
 
-    const bullEntry =
-      st12 === 1 && st14 === 1 && vwapOkBull && volOk && curr.rsi4! > curr.rsiWma21! && (rsiUp || crossUp);
-    const bearEntry =
-      st12 === -1 && st14 === -1 && vwapOkBear && volOk && curr.rsi4! < curr.rsiWma21! && (rsiDown || crossDown);
-
-    if (bullEntry || bearEntry) {
-      const side: 'CE' | 'PE' = bullEntry ? 'CE' : 'PE';
-      const { strike, delta, basePremium } = resolveStrike(c.close, side, options.strikeMode);
-      active = {
-        side,
-        strike,
-        delta,
-        entryDate: c.dateStr,
-        entryTime: c.timeHm,
-        entrySpot: c.close,
-        entryOpt: basePremium,
-        peakOpt: basePremium,
-        slOpt: Math.max(1, basePremium - options.slPoints),
-        targetOpt: basePremium + options.targetPoints,
-        barsHeld: 0,
-      };
-      tradesToday += 1;
+    if (bothGreen && vwapOkBull && volOk && (crossUp || (turnedBothGreen && hasRecentCrossUp))) {
+      armed = { side: 'CE', triggerSpot: c.high, armedTime: c.timeHm };
+    } else if (bothRed && vwapOkBear && volOk && (crossDown || (turnedBothRed && hasRecentCrossDown))) {
+      armed = { side: 'PE', triggerSpot: c.low, armedTime: c.timeHm };
     }
   }
 

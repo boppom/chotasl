@@ -584,13 +584,24 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
       return;
     }
 
+    const requestedOrderType: 'LIMIT' | 'MARKET' =
+      String(body.orderType ?? 'LIMIT').trim().toUpperCase() === 'MARKET' ? 'MARKET' : 'LIMIT';
+    const istNow = getIstNowParts();
+    const submittedAtIst = `${istNow.dateStr} ${istNow.timeHms} IST`;
+
     if (mode === 'paper') {
+      const orderId = `NSIM-${Math.floor(100000 + Math.random() * 899999)}`;
       res.json({
         ok: true,
         mode: 'paper',
-        brokerOrderId: `NSIM-${Math.floor(100000 + Math.random() * 899999)}`,
+        orderType: requestedOrderType,
+        brokerOrderId: orderId,
+        limitPrice: entryLtp,
         fillPrice: entryLtp,
-        message: `Paper ${side} ${qty} ${symbol} @ ₹${entryLtp.toFixed(2)}`,
+        slippagePts: 0,
+        brokerStatus: 'SIMULATED',
+        submittedAtIst,
+        message: `Paper ${requestedOrderType} ${side} ${qty} ${symbol} @ ₹${entryLtp.toFixed(2)} (0 slippage)`,
       });
       return;
     }
@@ -611,13 +622,42 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
       return;
     }
 
+    // Fetch exact live Fyers quote right before pushing a zero-slippage LIMIT order
+    let exactLimitPrice = entryLtp;
+    if (requestedOrderType === 'LIMIT') {
+      try {
+        const qUrl = new URL(`${FYERS_API_HOST}/data/quotes`);
+        qUrl.searchParams.set('symbols', symbol);
+        const qResp = await fyersFetch(qUrl.toString(), {
+          method: 'GET',
+          headers: {
+            Authorization: `${creds.clientId}:${tokenInfo.accessToken}`,
+            Accept: 'application/json',
+          },
+          signal: AbortSignal.timeout(4_000),
+        });
+        if (qResp.ok) {
+          const qJson = (await qResp.json()) as {
+            s?: string;
+            d?: Array<{ n?: string; s?: string; v?: { lp?: number } }>;
+          };
+          const liveLp = Number(qJson.d?.[0]?.v?.lp);
+          if (qJson.s === 'ok' && Number.isFinite(liveLp) && liveLp > 0) {
+            exactLimitPrice = roundTick(liveLp);
+          }
+        }
+      } catch {
+        // Fall back to validated UI limit price if quote request times out
+      }
+    }
+
     const payload: Record<string, unknown> = {
       symbol,
       qty,
-      type: 2, // Market order for instant execution on closed 5m Dual-SuperTrend signal / exit
+      type: requestedOrderType === 'LIMIT' ? 1 : 2, // 1 = Zero-slippage LIMIT order, 2 = MARKET (emergency exit)
       side: side === 'BUY' ? 1 : -1,
       productType: 'INTRADAY',
-      limitPrice: 0,
+      limitPrice: requestedOrderType === 'LIMIT' ? exactLimitPrice : 0,
       stopPrice: 0,
       validity: 'DAY',
       disclosedQty: 0,
@@ -638,10 +678,15 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
         body: JSON.stringify(payload),
         signal: AbortSignal.timeout(12_000),
       });
-      const data = (await fResp.json()) as { s?: string; id?: string; message?: string };
+      const data = (await fResp.json()) as { s?: string; id?: string; message?: string; code?: number };
       if (!fResp.ok || data.s !== 'ok') {
         res.status(502).json({
           ok: false,
+          mode: 'live',
+          orderType: requestedOrderType,
+          limitPrice: exactLimitPrice,
+          brokerStatus: 'REJECTED',
+          submittedAtIst,
           error: data.message || `Fyers rejected NIFTY order (HTTP ${fResp.status})`,
         });
         return;
@@ -649,12 +694,25 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
       res.json({
         ok: true,
         mode: 'live',
+        orderType: requestedOrderType,
         brokerOrderId: data.id || 'OK',
-        fillPrice: entryLtp,
-        message: `Live Fyers ${side} ${qty} ${symbol} submitted (${data.id || 'OK'})`,
+        limitPrice: exactLimitPrice,
+        fillPrice: exactLimitPrice,
+        slippagePts: 0,
+        brokerStatus: 'SUBMITTED',
+        submittedAtIst,
+        message: `Live Fyers ${requestedOrderType} ${side} ${qty} ${symbol} @ ₹${exactLimitPrice.toFixed(2)} (ID: ${data.id || 'OK'}) — ${data.message || 'Accepted'}`,
       });
     } catch {
-      res.status(502).json({ ok: false, error: 'Network error reaching Fyers order endpoint.' });
+      res.status(502).json({
+        ok: false,
+        mode: 'live',
+        orderType: requestedOrderType,
+        limitPrice: exactLimitPrice,
+        brokerStatus: 'REJECTED',
+        submittedAtIst,
+        error: 'Network error reaching Fyers order endpoint.',
+      });
     }
   });
 

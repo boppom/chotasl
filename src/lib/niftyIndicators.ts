@@ -137,12 +137,17 @@ export function computeSuperTrend(
 /**
  * Session-anchored VWAP using typical price hlc3 = (H+L+C)/3.
  * Resets cumulative PV & V on every new IST trading date (09:15 IST session open).
+ * When a feed reports 0 volume for the entire session so far (e.g., NIFTY50 spot index),
+ * falls back cleanly to equal-weighted session typical price (TWAP) so the VWAP line
+ * always reflects intraday fair value on every chart.
  */
 export function computeSessionVWAP(candles: NiftyCandle[]): (number | null)[] {
   const out: (number | null)[] = new Array(candles.length).fill(null);
   let activeDate = '';
   let cumPV = 0;
   let cumVol = 0;
+  let cumHlc3 = 0;
+  let count = 0;
 
   for (let i = 0; i < candles.length; i++) {
     const c = candles[i];
@@ -150,14 +155,26 @@ export function computeSessionVWAP(candles: NiftyCandle[]): (number | null)[] {
       activeDate = c.dateStr;
       cumPV = 0;
       cumVol = 0;
+      cumHlc3 = 0;
+      count = 0;
     }
     const hlc3 = (c.high + c.low + c.close) / 3;
+    if (Number.isFinite(hlc3) && hlc3 > 0) {
+      cumHlc3 += hlc3;
+      count += 1;
+    }
     const vol = Number.isFinite(c.volume) && c.volume > 0 ? c.volume : 0;
     if (vol > 0) {
       cumPV += hlc3 * vol;
       cumVol += vol;
     }
-    out[i] = cumVol > 0 ? cumPV / cumVol : null;
+    if (cumVol > 0) {
+      out[i] = cumPV / cumVol;
+    } else if (count > 0) {
+      out[i] = cumHlc3 / count;
+    } else {
+      out[i] = null;
+    }
   }
 
   return out;
