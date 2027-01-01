@@ -1,5 +1,5 @@
 // Signal engine & state manager for NIFTY 50 Dual-SuperTrend Screener
-import { type NiftyIndicatorPoint } from './niftyIndicators';
+import { type NiftyIndicatorPoint } from './niftyIndicators.js';
 
 export interface NiftyExpiryItem {
   date: string; // Display date from Fyers expiryData

@@ -1,7 +1,7 @@
 // Pure TypeScript 1-Year Month-Wise Backtester for NIFTY 50 Dual-SuperTrend (12,1 & 14,2)
 // Uses ATM+1 option strike (default: CE = ATM+50, PE = ATM-50) with realistic delta/theta modeling.
-import { computeNiftyIndicators, type NiftyCandle } from './niftyIndicators';
-import type { NiftyStrikeMode } from './niftyScreenerEngine';
+import { computeNiftyIndicators, type NiftyCandle } from './niftyIndicators.js';
+import type { NiftyStrikeMode } from './niftyScreenerEngine.js';
 
 export interface NiftyBacktestOptions {
   strikeMode: NiftyStrikeMode;
