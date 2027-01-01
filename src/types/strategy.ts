@@ -11,6 +11,8 @@ export type RunMode = 'live' | 'backtest';
 export type AppTab =
   | 'live'
   | 'nifty'
+  | 'hourly'
+  | 'bearish'
   | 'alerts'
   | 'backtest'
   | 'fyers'

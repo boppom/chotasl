@@ -44,6 +44,8 @@ import {
 } from '../src/lib/atmStrike.js';
 import { lookupLiveOptionContract, getLiveUnderlyingExpiryMeta, resolveStrikeChoicesFromMeta } from './fyersMaster.js';
 import { registerNiftyRoutes } from './niftyMarketData.js';
+import { registerHourlyScannerRoutes } from './hourlyScannerRoutes.js';
+import { registerBearishFuturesRoutes } from './bearishFuturesRoutes.js';
 import { estimateBlackScholesOption, getEstimatedLotSize, getNextMonthlyExpiry } from '../src/lib/optionPricing.js';
 import { evaluateStockReplay } from '../src/lib/replayEngine.js';
 import {
@@ -2865,6 +2867,14 @@ export function createApiApp() {
     getActiveFyersToken,
     fyersFetch: (url, init) => fyersFetch(url, init as never),
   });
+
+  registerHourlyScannerRoutes(app, {
+    getFyersCredentials,
+    getActiveFyersToken,
+    fyersFetch: (url, init) => fyersFetch(url, init as never),
+  });
+
+  registerBearishFuturesRoutes(app);
 
   app.all('/api/*', (_req: Request, res: Response) => {
     res.status(404).json({ ok: false, error: 'API route not found.' });

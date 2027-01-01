@@ -4,15 +4,19 @@ import {
   BarChart3,
   Bell,
   ClipboardList,
+  Clock,
   Code2,
   PlayCircle,
+  TrendingDown,
   TrendingUp,
   X,
 } from 'lucide-react';
 import { AlertsView } from './components/AlertsView';
 import { BacktestView } from './components/BacktestView';
+import { BearishFuturesTab } from './components/BearishFuturesTab';
 import { CliPreviewView } from './components/CliPreviewView';
 import { CodeStudioView } from './components/CodeStudioView';
+import { HourlyScannerTab } from './components/HourlyScannerTab';
 import { LiveScannerView } from './components/LiveScannerView';
 import { NiftyScreenerTab } from './components/NiftyScreenerTab';
 import { OrdersLedgerView } from './components/OrdersLedgerView';
@@ -872,6 +876,10 @@ export default function App() {
 
         {activeTab === 'nifty' && <NiftyScreenerTab fyersStatus={fyersStatus} />}
 
+        {activeTab === 'hourly' && <HourlyScannerTab fyersStatus={fyersStatus} />}
+
+        {activeTab === 'bearish' && <BearishFuturesTab fyersStatus={fyersStatus} />}
+
         {activeTab === 'alerts' && (
           <AlertsView
             alerts={effectiveAlerts}
@@ -978,12 +986,14 @@ export default function App() {
       {/* Mobile Fixed Thumb-Zone Bottom Tab Bar (< md) */}
       <nav
         aria-label="Mobile bottom navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-[60px] bg-white/95 dark:bg-slate-950/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-7 items-center"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-[60px] bg-white/95 dark:bg-slate-950/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 flex items-center overflow-x-auto"
       >
         {(
           [
             { id: 'live', label: 'Live', Icon: Activity },
             { id: 'nifty', label: 'NIFTY', Icon: TrendingUp },
+            { id: 'hourly', label: '1H', Icon: Clock },
+            { id: 'bearish', label: 'Bear', Icon: TrendingDown },
             { id: 'alerts', label: 'Alerts', Icon: Bell },
             { id: 'backtest', label: 'Test', Icon: BarChart3 },
             { id: 'fyers', label: 'Orders', Icon: ClipboardList },
@@ -997,7 +1007,7 @@ export default function App() {
               key={id}
               type="button"
               onClick={() => handleSelectTab(id)}
-              className={`relative min-h-[48px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
+              className={`relative shrink-0 min-w-[54px] flex-1 min-h-[48px] flex flex-col items-center justify-center gap-0.5 transition-colors ${
                 active
                   ? 'text-blue-700 dark:text-sky-400 font-semibold'
                   : 'text-slate-500 dark:text-slate-400'

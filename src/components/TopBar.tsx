@@ -15,6 +15,8 @@ interface TopBarProps {
 const NAV_ITEMS: { id: AppTab; label: string }[] = [
   { id: 'live', label: 'Live Scanner' },
   { id: 'nifty', label: 'NIFTY 50 Algo' },
+  { id: 'hourly', label: '1H Futures' },
+  { id: 'bearish', label: 'Bearish Fut' },
   { id: 'alerts', label: 'Alerts' },
   { id: 'backtest', label: 'Backtest' },
   { id: 'fyers', label: 'Orders' },
@@ -50,7 +52,7 @@ export function TopBar({
         {/* Zone 2: Clean single-line desktop nav links */}
         <nav
           aria-label="Primary workspace navigation"
-          className="hidden md:flex items-center md:gap-4 lg:gap-7"
+          className="hidden md:flex items-center md:gap-3 lg:gap-5"
         >
           {NAV_ITEMS.map((item) => {
             const active = item.id === 'code' ? isCodeGroup : activeTab === item.id;
@@ -59,7 +61,7 @@ export function TopBar({
                 key={item.id}
                 type="button"
                 onClick={() => onSelectTab(item.id)}
-                className={`relative py-2 text-sm font-medium whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded ${
+                className={`relative py-2 text-xs lg:text-sm font-medium whitespace-nowrap shrink-0 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-600 rounded ${
                   active
                     ? 'text-slate-900 dark:text-white'
                     : 'text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-slate-100'
