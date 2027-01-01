@@ -93,10 +93,33 @@ export function TradeTicketSheet({
   const isFnoStock = alert ? getStockSegment(alert.ticker) === 'FNO' : false;
   const strategyOptionType: 'CE' | 'PE' = alert?.side === 'SELL' ? 'PE' : 'CE';
 
+  const isAlertCandle = alert ? alert.kind !== 'ENTRY_TRIGGERED' : false;
   const baseSpot = useMemo(() => {
     if (!alert) return 0;
     return alert.triggerPrice && alert.triggerPrice > 0 ? roundTick(alert.triggerPrice) : 0;
   }, [alert]);
+
+  const currentSpot = useMemo(() => {
+    if (!alert) return 0;
+    return alert.currentSpot && alert.currentSpot > 0 ? roundTick(alert.currentSpot) : 0;
+  }, [alert]);
+
+  const spotAlreadyCrossed = useMemo(() => {
+    if (!alert || !isAlertCandle || currentSpot <= 0 || baseSpot <= 0) return false;
+    return alert.side === 'SELL' ? currentSpot <= baseSpot : currentSpot >= baseSpot;
+  }, [alert, isAlertCandle, currentSpot, baseSpot]);
+
+  const remainingSpotDist = useMemo(() => {
+    if (!alert || !isAlertCandle || currentSpot <= 0 || baseSpot <= 0 || spotAlreadyCrossed) {
+      return 0;
+    }
+    return alert.side === 'SELL'
+      ? Math.max(0, currentSpot - baseSpot)
+      : Math.max(0, baseSpot - currentSpot);
+  }, [alert, isAlertCandle, currentSpot, baseSpot, spotAlreadyCrossed]);
+
+  const orderTypeRef = useRef(orderType);
+  orderTypeRef.current = orderType;
 
   const baseStockSlDist = useMemo(() => {
     if (!alert || baseSpot <= 0) return 0;
@@ -147,7 +170,9 @@ export function TradeTicketSheet({
     setInstrument(fno ? 'OPTION' : 'EQUITY');
     setExitLegMode('split_50_50');
     setConfirmLive(false);
-    setOrderType(alert.kind === 'ENTRY_TRIGGERED' ? 'LIMIT' : 'STOP_LIMIT');
+    setOrderType(
+      alert.kind === 'ENTRY_TRIGGERED' || spotAlreadyCrossed ? 'LIMIT' : 'STOP_LIMIT'
+    );
     setSlippagePct(0.5);
 
     setEqQty(String(Math.max(1, alert.quantity ?? (slDist > 0 ? Math.floor(1000 / slDist) : 1))));
@@ -163,7 +188,31 @@ export function TradeTicketSheet({
     userEditedPricesRef.current = false;
     setError(null);
     setSuccessMsg(null);
-  }, [alert, initialMode, baseSpot]);
+  }, [alert, initialMode, baseSpot, spotAlreadyCrossed]);
+
+  const computeOptionLevelsForOrderType = (
+    q: OptionQuoteState,
+    targetOrderType: 'STOP_LIMIT' | 'LIMIT' | 'MARKET'
+  ) => {
+    const prem = roundTick(Math.max(0.05, q.premium));
+    const absDelta = Math.max(0.15, Math.min(0.95, Math.abs(q.delta)));
+    const shouldProjectAboveLtp =
+      targetOrderType === 'STOP_LIMIT' && isAlertCandle && !spotAlreadyCrossed;
+    const liveRef = roundTick(Math.max(prem, q.ask && q.ask > 0 ? q.ask : 0));
+    const minBuffer = Math.max(0.1, roundTick(liveRef * 0.002));
+    const entry = shouldProjectAboveLtp
+      ? roundTick(Math.max(liveRef + minBuffer, prem + remainingSpotDist * absDelta))
+      : prem;
+    const slPts = roundTick(
+      Math.min(Math.max(0.05, entry - 0.05), Math.max(0.05, baseStockSlDist * absDelta))
+    );
+    const tgtPts = roundTick(Math.max(0.05, baseStockTgtDist * absDelta));
+    return {
+      entry,
+      sl: roundTick(Math.max(0.05, entry - slPts)),
+      target: roundTick(entry + tgtPts),
+    };
+  };
 
   // Fetch live Fyers / Black-Scholes option quote on contract change/manual refresh and poll every 3s while open
   useEffect(() => {
@@ -175,15 +224,10 @@ export function TradeTicketSheet({
     const applyEstimate = (q: OptionQuoteState, updatePriceFields: boolean) => {
       setOptQuote(q);
       if (!updatePriceFields) return;
-      const prem = roundTick(Math.max(0.05, q.premium));
-      const absDelta = Math.max(0.15, Math.min(0.95, Math.abs(q.delta)));
-      const slPts = roundTick(
-        Math.min(prem - 0.05, Math.max(0.05, baseStockSlDist * absDelta))
-      );
-      const tgtPts = roundTick(Math.max(0.05, baseStockTgtDist * absDelta));
-      setOptEntry(prem);
-      setOptSl(roundTick(Math.max(0.05, prem - slPts)));
-      setOptTarget(roundTick(prem + tgtPts));
+      const levels = computeOptionLevelsForOrderType(q, orderTypeRef.current);
+      setOptEntry(levels.entry);
+      setOptSl(levels.sl);
+      setOptTarget(levels.target);
     };
 
     const localEst = estimateBlackScholesOption(baseSpot, selectedStrike, optionType);
@@ -273,6 +317,9 @@ export function TradeTicketSheet({
     baseSpot,
     baseStockSlDist,
     baseStockTgtDist,
+    remainingSpotDist,
+    isAlertCandle,
+    spotAlreadyCrossed,
     quoteRefreshTick,
   ]);
 
@@ -344,10 +391,27 @@ export function TradeTicketSheet({
   const contractOk = !isOption || (selectedStrike > 0 && safeLotSize > 0 && safeLots > 0);
   const geometryValid = slSideOk && tpSideOk && contractOk;
 
+  const liveOptionRef =
+    isOption && optQuote?.source === 'fyers_live'
+      ? roundTick(Math.max(optQuote.premium, optQuote.ask && optQuote.ask > 0 ? optQuote.ask : 0))
+      : 0;
+  const slLimitBelowLtp =
+    isOption &&
+    orderType === 'STOP_LIMIT' &&
+    effectiveSide === 'BUY' &&
+    liveOptionRef > 0 &&
+    entryTick <= liveOptionRef;
+  const safeBumpTrigger =
+    liveOptionRef > 0
+      ? roundTick(liveOptionRef + Math.max(0.1, roundTick(liveOptionRef * 0.002)))
+      : 0;
+
   const liveBlockedReason = !isFyersConnected
     ? 'Click Fyers Connect in the top-right header before placing a live order.'
     : !contractOk
     ? 'Select a valid option strike and lot size before placing a live option order.'
+    : slLimitBelowLtp
+    ? `BUY SL-Limit trigger (₹${entryTick.toFixed(2)}) must be strictly above live LTP/Ask (₹${liveOptionRef.toFixed(2)}) or Fyers will reject it.`
     : !geometryValid
     ? effectiveSide === 'BUY'
       ? requiresTarget
@@ -357,6 +421,19 @@ export function TradeTicketSheet({
       ? 'For SELL live orders, Stop Loss must be above Entry and Target below Entry (min ₹0.05 away).'
       : 'For SELL live orders, Stop Loss must be above Entry (min ₹0.05 away).'
     : null;
+
+  const handleBumpTriggerAboveLtp = () => {
+    if (!isOption || safeBumpTrigger <= 0) return;
+    const oldEntry = entryTick > 0 ? entryTick : safeBumpTrigger;
+    const slDist = Math.max(0.05, oldEntry - slTick);
+    const tgtDist = Math.max(0.05, tgtTick - oldEntry);
+    setOptEntry(safeBumpTrigger);
+    setOptSl(roundTick(Math.max(0.05, safeBumpTrigger - Math.min(safeBumpTrigger - 0.05, slDist))));
+    setOptTarget(roundTick(safeBumpTrigger + tgtDist));
+    userEditedPricesRef.current = true;
+    setConfirmLive(false);
+    setError(null);
+  };
 
   const handleModeChange = (nextMode: 'paper' | 'live') => {
     setMode(nextMode);
@@ -455,6 +532,10 @@ export function TradeTicketSheet({
         payload.fyersSymbol = displayFyersSymbol;
         payload.lotSize = safeLotSize;
         payload.lots = safeLots;
+        payload.spot = baseSpot;
+        if (currentSpot > 0) payload.currentSpot = currentSpot;
+        payload.stockSlDist = baseStockSlDist;
+        payload.stockTgtDist = baseStockTgtDist;
       }
 
       const resp = await fetch('/api/fyers/order', {
@@ -841,7 +922,17 @@ export function TradeTicketSheet({
                 <button
                   key={t}
                   type="button"
-                  onClick={() => setOrderType(t)}
+                  onClick={() => {
+                    setOrderType(t);
+                    setConfirmLive(false);
+                    setError(null);
+                    if (isOption && optQuote && !userEditedPricesRef.current) {
+                      const levels = computeOptionLevelsForOrderType(optQuote, t);
+                      setOptEntry(levels.entry);
+                      setOptSl(levels.sl);
+                      setOptTarget(levels.target);
+                    }
+                  }}
                   className={`min-h-[40px] text-xs font-medium rounded-lg border transition-colors ${
                     orderType === t
                       ? 'bg-blue-50 dark:bg-blue-950/50 border-blue-600 text-blue-800 dark:text-sky-300'
@@ -852,9 +943,14 @@ export function TradeTicketSheet({
                 </button>
               ))}
             </div>
-            {orderType === 'STOP_LIMIT' && alert.kind !== 'ENTRY_TRIGGERED' && (
+            {isAlertCandle && spotAlreadyCrossed && (
+              <p className="text-[11px] text-amber-800 dark:text-amber-300 pt-0.5">
+                Spot (₹{currentSpot.toFixed(2)}) already crossed the alert candle level (₹{baseSpot.toFixed(2)}). Use <strong>Limit + Slip</strong> — a BUY SL-Limit at the old alert level sits below live LTP and will be rejected by Fyers.
+              </p>
+            )}
+            {orderType === 'STOP_LIMIT' && isAlertCandle && !spotAlreadyCrossed && (
               <p className="text-[11px] text-indigo-700 dark:text-indigo-300 pt-0.5">
-                Prepared for alert candle {alert.time} IST — Fyers waits at your trigger level and auto-releases if the candle fails or trails (when Auto-Trade is playing).
+                Prepared for alert candle {alert.time} IST — SL-Limit trigger is projected above live LTP/Ask for the remaining spot move to ₹{baseSpot.toFixed(2)} (Fyers auto-releases if the candle fails or trails when Auto-Trade is playing).
               </p>
             )}
             {orderType === 'LIMIT' && (
@@ -1088,8 +1184,36 @@ export function TradeTicketSheet({
           </div>
 
           {mode === 'live' && liveBlockedReason && (
-            <div className="px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-lg">
-              {liveBlockedReason}
+            <div className="px-3.5 py-2.5 text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-lg space-y-2">
+              <div>{liveBlockedReason}</div>
+              {slLimitBelowLtp && (
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={handleBumpTriggerAboveLtp}
+                    className="min-h-[32px] px-2.5 text-[11px] font-semibold rounded-md bg-amber-600 hover:bg-amber-500 text-white"
+                  >
+                    Bump Above LTP (₹{safeBumpTrigger.toFixed(2)})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setOrderType('LIMIT');
+                      setConfirmLive(false);
+                      setError(null);
+                      if (optQuote && !userEditedPricesRef.current) {
+                        const levels = computeOptionLevelsForOrderType(optQuote, 'LIMIT');
+                        setOptEntry(levels.entry);
+                        setOptSl(levels.sl);
+                        setOptTarget(levels.target);
+                      }
+                    }}
+                    className="min-h-[32px] px-2.5 text-[11px] font-semibold rounded-md border border-amber-400 dark:border-amber-700 text-amber-900 dark:text-amber-200 hover:bg-amber-100 dark:hover:bg-amber-900/40"
+                  >
+                    Switch to Limit + Slip
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

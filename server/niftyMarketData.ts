@@ -1,0 +1,911 @@
+// Isolated Fyers Data, Option Chain & Execution adapter for NIFTY 50 Dual-SuperTrend Screener.
+// Reuses existing authenticated Fyers session/token helpers and static IP proxy `fyersFetch` without modifying them.
+import type { Express, Request, Response } from 'express';
+import { getIstNowParts } from '../src/lib/nseUniverse.js';
+import type { NiftyCandle } from '../src/lib/niftyIndicators.js';
+import {
+  runNiftyBacktest,
+  type NiftyBacktestReport,
+} from '../src/lib/niftyBacktestEngine.js';
+import type {
+  NiftyExpiryItem,
+  NiftyMarketPayload,
+  NiftyOptionChainLeg,
+  NiftyOptionStrikeRow,
+  NiftyStrikeMode,
+} from '../src/lib/niftyScreenerEngine.js';
+import { getFyersOptionMaster } from './fyersMaster.js';
+import { isAllowedRequestOrigin } from './oauthHelpers.js';
+
+const FYERS_API_HOST = 'https://api-t1.fyers.in';
+const NIFTY_SPOT_SYMBOL = 'NSE:NIFTY50-INDEX';
+const NIFTY_ORDER_SYMBOL_RE = /^NSE:NIFTY[A-Z0-9-]{4,32}$/;
+const DEFAULT_NIFTY_LOT_SIZE = 75;
+
+export interface NiftyRouteDeps {
+  getFyersCredentials: () => { clientId: string; secretKey: string; redirectUri: string };
+  getActiveFyersToken: (req: Request) => { accessToken: string; source: 'oauth' | 'env' | 'none' };
+  fyersFetch: (
+    url: string,
+    init?: Record<string, unknown>
+  ) => Promise<{ ok: boolean; status: number; json: () => Promise<unknown> }>;
+}
+
+const IST_FORMATTER_DATE = new Intl.DateTimeFormat('en-CA', {
+  timeZone: 'Asia/Kolkata',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+});
+
+const IST_FORMATTER_HM = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Kolkata',
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+function formatIstDate(epochSec: number): string {
+  return IST_FORMATTER_DATE.format(new Date(epochSec * 1000));
+}
+
+function formatIstHm(epochSec: number): string {
+  return IST_FORMATTER_HM.format(new Date(epochSec * 1000));
+}
+
+function round2(n: number): number {
+  return Number(n.toFixed(2));
+}
+
+function roundTick(n: number): number {
+  return Number((Math.round(n * 20) / 20).toFixed(2));
+}
+
+/** Return the exact epoch second immediately before the current forming 5-minute candle */
+function getLastCompleted5mBoundarySec(): number {
+  const nowSec = Math.floor(Date.now() / 1000);
+  const currentBucketStart = Math.floor(nowSec / 300) * 300;
+  return currentBucketStart - 1;
+}
+
+/** Keep only valid completed 5-minute NSE trading session candles (09:15–15:25 IST) */
+function filterCompletedNse5m(raw: NiftyCandle[], completedCutoffSec: number): NiftyCandle[] {
+  const byTs = new Map<number, NiftyCandle>();
+  for (const c of raw) {
+    if (!Number.isFinite(c.timestamp) || !Number.isFinite(c.close) || c.close <= 0) continue;
+    // Exclude any candle whose 5-minute bar has not closed yet
+    if (c.timestamp + 300 > completedCutoffSec + 1) continue;
+    if (c.timeHm < '09:15' || c.timeHm > '15:25') continue;
+    byTs.set(c.timestamp, c);
+  }
+  return Array.from(byTs.values()).sort((a, b) => a.timestamp - b.timestamp);
+}
+
+/** Parse Fyers /data/history candle array `[ts, o, h, l, c, v]` */
+function parseFyersHistoryCandles(rows: number[][]): NiftyCandle[] {
+  return rows
+    .filter((r) => Array.isArray(r) && r.length >= 5)
+    .map((r) => {
+      const ts = Math.floor(Number(r[0]));
+      return {
+        timestamp: ts,
+        dateStr: formatIstDate(ts),
+        timeHm: formatIstHm(ts),
+        open: round2(Number(r[1])),
+        high: round2(Number(r[2])),
+        low: round2(Number(r[3])),
+        close: round2(Number(r[4])),
+        volume: Number.isFinite(Number(r[5])) && Number(r[5]) > 0 ? Number(r[5]) : 0,
+      };
+    });
+}
+
+/** Fallback: Yahoo Finance ^NSEI 5m candles when Fyers is not yet connected */
+async function fetchYahooNiftyFallback(completedCutoffSec: number): Promise<NiftyCandle[]> {
+  const url = 'https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI?interval=5m&range=15d';
+  const resp = await fetch(url, {
+    headers: { 'User-Agent': 'Mozilla/5.0' },
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!resp.ok) return [];
+  const json = (await resp.json()) as {
+    chart?: {
+      result?: Array<{
+        timestamp?: number[];
+        indicators?: {
+          quote?: Array<{
+            open?: (number | null)[];
+            high?: (number | null)[];
+            low?: (number | null)[];
+            close?: (number | null)[];
+            volume?: (number | null)[];
+          }>;
+        };
+      }>;
+    };
+  };
+  const r = json.chart?.result?.[0];
+  const tsList = r?.timestamp ?? [];
+  const q = r?.indicators?.quote?.[0];
+  if (!q || tsList.length === 0) return [];
+  const raw: NiftyCandle[] = [];
+  for (let i = 0; i < tsList.length; i++) {
+    const o = q.open?.[i];
+    const h = q.high?.[i];
+    const l = q.low?.[i];
+    const c = q.close?.[i];
+    if (o == null || h == null || l == null || c == null || c <= 0) continue;
+    const ts = Math.floor(tsList[i]);
+    raw.push({
+      timestamp: ts,
+      dateStr: formatIstDate(ts),
+      timeHm: formatIstHm(ts),
+      open: round2(o),
+      high: round2(h),
+      low: round2(l),
+      close: round2(c),
+      volume: Number(q.volume?.[i]) > 0 ? Number(q.volume?.[i]) : 0,
+    });
+  }
+  return filterCompletedNse5m(raw, completedCutoffSec);
+}
+
+/** Resolve front-month active NIFTY Futures symbol (e.g. NSE:NIFTY27JANFUT) from Fyers option master */
+async function resolveFrontMonthNiftyFuturesSymbol(): Promise<{
+  symbol: string | null;
+  lotSize: number;
+}> {
+  try {
+    const master = await getFyersOptionMaster();
+    if (!master) return { symbol: null, lotSize: DEFAULT_NIFTY_LOT_SIZE };
+    for (const [k, meta] of master.byUnderlyingMonth.entries()) {
+      if (k.startsWith('NIFTY|') && meta.lotSize > 0) {
+        return { symbol: null, lotSize: meta.lotSize };
+      }
+    }
+    return { symbol: null, lotSize: DEFAULT_NIFTY_LOT_SIZE };
+  } catch {
+    return { symbol: null, lotSize: DEFAULT_NIFTY_LOT_SIZE };
+  }
+}
+
+/** Build candidate current-month NIFTY FUT symbol (Fyers format: NSE:NIFTY<YY><MMM>FUT) */
+function getCurrentNiftyFuturesCandidates(): string[] {
+  const months = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+  const now = new Date();
+  const istDate = formatIstDate(Math.floor(now.getTime() / 1000));
+  const [yStr, mStr] = istDate.split('-');
+  const y = Number(yStr);
+  const m = Number(mStr) - 1;
+  const nextM = (m + 1) % 12;
+  const nextY = m === 11 ? y + 1 : y;
+  return [
+    `NSE:NIFTY${String(y).slice(-2)}${months[m]}FUT`,
+    `NSE:NIFTY${String(nextY).slice(-2)}${months[nextM]}FUT`,
+  ];
+}
+
+export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
+  const { getFyersCredentials, getActiveFyersToken, fyersFetch } = deps;
+
+  /**
+   * GET /api/nifty/data?useFuturesProxy=0|1&expiryTs=...
+   * Returns >=200 completed 5m candles, live spot LTP, expiryData, and live ATM option chain.
+   */
+  app.get('/api/nifty/data', async (req: Request, res: Response) => {
+    const useFuturesProxy = String(req.query.useFuturesProxy ?? '0') === '1';
+    const requestedExpiryTs = String(req.query.expiryTs ?? '').trim();
+    const rawStrikeMode = String(req.query.strikeMode ?? 'ATM+1').trim().toUpperCase();
+    const strikeMode: NiftyStrikeMode =
+      rawStrikeMode === 'ATM' || rawStrikeMode === 'ITM-1' ? rawStrikeMode : 'ATM+1';
+    const creds = getFyersCredentials();
+    const tokenInfo = getActiveFyersToken(req);
+    const ist = getIstNowParts();
+    const warnings: string[] = [];
+
+    const completedCutoffSec = getLastCompleted5mBoundarySec();
+    // 14 calendar days back ensures >= 200 completed 5-minute candles even across holiday weekends
+    const rangeFromSec = completedCutoffSec - 14 * 24 * 60 * 60;
+
+    let candles: NiftyCandle[] = [];
+    let spotLtp = 0;
+    let source: 'fyers' | 'yahoo_fallback' = 'yahoo_fallback';
+    let volumeSource: 'index' | 'futures_proxy' | 'unavailable' = 'unavailable';
+    let futuresSymbol: string | null = null;
+    let expiryData: NiftyExpiryItem[] = [];
+    let selectedExpiry: string | null = null;
+    let atmStrike: number | null = null;
+    let optionChain: NiftyOptionStrikeRow[] = [];
+    let recommendedCe: NiftyOptionChainLeg | null = null;
+    let recommendedPe: NiftyOptionChainLeg | null = null;
+
+    const { lotSize } = await resolveFrontMonthNiftyFuturesSymbol();
+
+    if (creds.clientId && tokenInfo.accessToken) {
+      const authHeader = {
+        Authorization: `${creds.clientId}:${tokenInfo.accessToken}`,
+        Accept: 'application/json',
+      };
+
+      // 1) Fetch completed 5-minute history for NSE:NIFTY50-INDEX
+      try {
+        const histUrl = new URL(`${FYERS_API_HOST}/data/history`);
+        histUrl.searchParams.set('symbol', NIFTY_SPOT_SYMBOL);
+        histUrl.searchParams.set('resolution', '5');
+        histUrl.searchParams.set('date_format', '0');
+        histUrl.searchParams.set('range_from', String(rangeFromSec));
+        histUrl.searchParams.set('range_to', String(completedCutoffSec));
+        histUrl.searchParams.set('cont_flag', '1');
+
+        const hResp = await fyersFetch(histUrl.toString(), {
+          method: 'GET',
+          headers: authHeader,
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (hResp.ok) {
+          const hJson = (await hResp.json()) as { s?: string; candles?: number[][] };
+          if (hJson.s === 'ok' && Array.isArray(hJson.candles)) {
+            candles = filterCompletedNse5m(parseFyersHistoryCandles(hJson.candles), completedCutoffSec);
+            if (candles.length > 0) {
+              source = 'fyers';
+              const hasVol = candles.some((c) => c.volume > 0);
+              volumeSource = hasVol ? 'index' : 'unavailable';
+            }
+          }
+        }
+      } catch {
+        warnings.push('Fyers history request timed out — trying fallback.');
+      }
+
+      // 2) Optional Futures Proxy for VWAP/Volume if spot index returns 0 volume or user toggled Futures proxy
+      if (candles.length > 0 && (useFuturesProxy || volumeSource === 'unavailable')) {
+        for (const candSym of getCurrentNiftyFuturesCandidates()) {
+          try {
+            const futUrl = new URL(`${FYERS_API_HOST}/data/history`);
+            futUrl.searchParams.set('symbol', candSym);
+            futUrl.searchParams.set('resolution', '5');
+            futUrl.searchParams.set('date_format', '0');
+            futUrl.searchParams.set('range_from', String(rangeFromSec));
+            futUrl.searchParams.set('range_to', String(completedCutoffSec));
+            futUrl.searchParams.set('cont_flag', '1');
+            const fResp = await fyersFetch(futUrl.toString(), {
+              method: 'GET',
+              headers: authHeader,
+              signal: AbortSignal.timeout(8_000),
+            });
+            if (!fResp.ok) continue;
+            const fJson = (await fResp.json()) as { s?: string; candles?: number[][] };
+            if (fJson.s !== 'ok' || !Array.isArray(fJson.candles) || fJson.candles.length === 0) continue;
+            const futBars = filterCompletedNse5m(parseFyersHistoryCandles(fJson.candles), completedCutoffSec);
+            if (!futBars.some((b) => b.volume > 0)) continue;
+            const futVolByTs = new Map(futBars.map((b) => [b.timestamp, b.volume]));
+            candles = candles.map((c) => ({
+              ...c,
+              volume: futVolByTs.get(c.timestamp) ?? c.volume,
+            }));
+            futuresSymbol = candSym;
+            volumeSource = 'futures_proxy';
+            break;
+          } catch {
+            // Try next futures month candidate
+          }
+        }
+        if (useFuturesProxy && volumeSource !== 'futures_proxy') {
+          warnings.push('Could not load NIFTY Futures volume proxy — showing index volume.');
+        }
+      }
+
+      // 3) Live NIFTY Spot LTP via /data/quotes
+      try {
+        const qUrl = new URL(`${FYERS_API_HOST}/data/quotes`);
+        qUrl.searchParams.set('symbols', NIFTY_SPOT_SYMBOL);
+        const qResp = await fyersFetch(qUrl.toString(), {
+          method: 'GET',
+          headers: authHeader,
+          signal: AbortSignal.timeout(6_000),
+        });
+        if (qResp.ok) {
+          const qJson = (await qResp.json()) as {
+            s?: string;
+            d?: Array<{ s?: string; v?: { lp?: number } }>;
+          };
+          const lp = Number(qJson.d?.[0]?.v?.lp);
+          if (qJson.s === 'ok' && Number.isFinite(lp) && lp > 0) {
+            spotLtp = round2(lp);
+          }
+        }
+      } catch {
+        // Fallback to last completed candle close
+      }
+
+      // 4) Live Option Chain with Greeks & expiryData
+      try {
+        const ocUrl = new URL(`${FYERS_API_HOST}/data/options-chain-v3`);
+        ocUrl.searchParams.set('symbol', NIFTY_SPOT_SYMBOL);
+        ocUrl.searchParams.set('strikecount', '5');
+        ocUrl.searchParams.set('greeks', '1');
+        if (requestedExpiryTs) {
+          ocUrl.searchParams.set('timestamp', requestedExpiryTs);
+        }
+        const ocResp = await fyersFetch(ocUrl.toString(), {
+          method: 'GET',
+          headers: authHeader,
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (ocResp.ok) {
+          const ocJson = (await ocResp.json()) as {
+            s?: string;
+            data?: {
+              expiryData?: Array<{ date?: string; expiry?: string | number; timestamp?: string | number }>;
+              optionsChain?: Array<{
+                symbol?: string;
+                strike_price?: number;
+                option_type?: string;
+                ltp?: number;
+                bid?: number;
+                ask?: number;
+                oi?: number;
+                volume?: number;
+                greeks?: { delta?: number; iv?: number };
+                delta?: number;
+                iv?: number;
+              }>;
+            };
+          };
+          const rawExpiries = ocJson.data?.expiryData ?? [];
+          expiryData = rawExpiries
+            .map((e) => ({
+              date: String(e.date ?? ''),
+              expiry: String(e.expiry ?? e.timestamp ?? ''),
+            }))
+            .filter((e) => e.date && e.expiry);
+          selectedExpiry =
+            (requestedExpiryTs && expiryData.some((e) => e.expiry === requestedExpiryTs)
+              ? requestedExpiryTs
+              : expiryData[0]?.expiry) ?? null;
+
+          const chainRows = ocJson.data?.optionsChain ?? [];
+          const strikeMap = new Map<number, NiftyOptionStrikeRow>();
+          for (const row of chainRows) {
+            const strike = Number(row.strike_price);
+            const optType = String(row.option_type ?? '').toUpperCase();
+            const sym = String(row.symbol ?? '').trim().toUpperCase();
+            if (!Number.isFinite(strike) || strike <= 0 || !sym) continue;
+            if (optType !== 'CE' && optType !== 'PE') continue;
+
+            const leg: NiftyOptionChainLeg = {
+              symbol: sym,
+              ltp: round2(Number(row.ltp) || 0),
+              bid: Number(row.bid) > 0 ? round2(Number(row.bid)) : undefined,
+              ask: Number(row.ask) > 0 ? round2(Number(row.ask)) : undefined,
+              delta: Number.isFinite(Number(row.greeks?.delta ?? row.delta))
+                ? round2(Number(row.greeks?.delta ?? row.delta))
+                : undefined,
+              iv: Number.isFinite(Number(row.greeks?.iv ?? row.iv))
+                ? round2(Number(row.greeks?.iv ?? row.iv))
+                : undefined,
+              oi: Number(row.oi) > 0 ? Number(row.oi) : undefined,
+              volume: Number(row.volume) > 0 ? Number(row.volume) : undefined,
+            };
+
+            const existing = strikeMap.get(strike) ?? { strike, ce: null, pe: null };
+            if (optType === 'CE') existing.ce = leg;
+            else existing.pe = leg;
+            strikeMap.set(strike, existing);
+          }
+
+          optionChain = Array.from(strikeMap.values()).sort((a, b) => a.strike - b.strike);
+        }
+      } catch {
+        warnings.push('Live NIFTY option chain temporarily unavailable.');
+      }
+    }
+
+    // Fallback to Yahoo Finance ^NSEI 5m candles if Fyers disconnected or history failed
+    if (candles.length === 0) {
+      try {
+        candles = await fetchYahooNiftyFallback(completedCutoffSec);
+        source = 'yahoo_fallback';
+        volumeSource = candles.some((c) => c.volume > 0) ? 'index' : 'unavailable';
+        if (!creds.clientId || !tokenInfo.accessToken) {
+          warnings.push(
+            'Fyers not connected — showing Yahoo Finance ^NSEI 5m candles for indicators & paper testing. Connect Fyers for live option chain & order execution.'
+          );
+        }
+      } catch {
+        res.status(502).json({
+          ok: false,
+          error: 'Unable to fetch NIFTY 50 5-minute candles from Fyers or Yahoo Finance.',
+        });
+        return;
+      }
+    }
+
+    if (spotLtp <= 0 && candles.length > 0) {
+      spotLtp = candles[candles.length - 1].close;
+    }
+
+    // Trim to most recent 260 completed candles (keeps payload fast while fully stabilizing ST, VWAP, RSI/WMA)
+    if (candles.length > 260) {
+      candles = candles.slice(-260);
+    }
+
+    // Resolve closest ATM strike + selected strikeMode (default ATM+1: CE = ATM+50, PE = ATM-50)
+    let recommendedCeStrike: number | null = null;
+    let recommendedPeStrike: number | null = null;
+    const applyStrikeOffset = (atm: number) => {
+      if (strikeMode === 'ATM+1') {
+        recommendedCeStrike = atm + 50;
+        recommendedPeStrike = atm - 50;
+      } else if (strikeMode === 'ITM-1') {
+        recommendedCeStrike = atm - 50;
+        recommendedPeStrike = atm + 50;
+      } else {
+        recommendedCeStrike = atm;
+        recommendedPeStrike = atm;
+      }
+    };
+
+    if (optionChain.length > 0 && spotLtp > 0) {
+      let best = optionChain[0];
+      let bestDist = Math.abs(best.strike - spotLtp);
+      for (const row of optionChain) {
+        const d = Math.abs(row.strike - spotLtp);
+        if (d < bestDist) {
+          best = row;
+          bestDist = d;
+        }
+      }
+      atmStrike = best.strike;
+      applyStrikeOffset(atmStrike);
+      const ceRow = optionChain.find((r) => r.strike === recommendedCeStrike) ?? best;
+      const peRow = optionChain.find((r) => r.strike === recommendedPeStrike) ?? best;
+      recommendedCe = ceRow.ce ?? best.ce;
+      recommendedPe = peRow.pe ?? best.pe;
+      recommendedCeStrike = ceRow.strike;
+      recommendedPeStrike = peRow.strike;
+    } else if (spotLtp > 0) {
+      // Standard 50-point strike rounding strictly for preview display when Fyers is disconnected
+      atmStrike = Math.round(spotLtp / 50) * 50;
+      applyStrikeOffset(atmStrike);
+    }
+
+    const lastCandle = candles.at(-1) ?? null;
+    const payload: NiftyMarketPayload = {
+      ok: true,
+      source,
+      volumeSource,
+      futuresSymbol,
+      spotSymbol: NIFTY_SPOT_SYMBOL,
+      spotLtp,
+      marketOpen: ist.isMarketOpen,
+      sessionDate: lastCandle?.dateStr ?? ist.dateStr,
+      fetchedAtIst: `${ist.dateStr} ${ist.timeHms} IST`,
+      lastClosedCandleTime: lastCandle ? `${lastCandle.dateStr} ${lastCandle.timeHm}` : null,
+      lotSize,
+      candles,
+      expiryData,
+      selectedExpiry,
+      atmStrike,
+      strikeMode,
+      recommendedCeStrike,
+      recommendedPeStrike,
+      optionChain,
+      recommendedCe,
+      recommendedPe,
+      warnings,
+    };
+
+    res.json(payload);
+  });
+
+  /**
+   * GET /api/nifty/ltp?symbols=NSE:NIFTY50-INDEX,NSE:NIFTY...
+   * Fast live LTP polling for active option position P&L & SL/Target tracking (no token exposure).
+   */
+  app.get('/api/nifty/ltp', async (req: Request, res: Response) => {
+    const creds = getFyersCredentials();
+    const tokenInfo = getActiveFyersToken(req);
+    if (!creds.clientId || !tokenInfo.accessToken) {
+      res.status(400).json({ ok: false, ltpMap: {}, error: 'Fyers not connected.' });
+      return;
+    }
+
+    const rawSymbols = String(req.query.symbols ?? NIFTY_SPOT_SYMBOL)
+      .split(',')
+      .map((s) => s.trim().toUpperCase())
+      .filter((s) => s === NIFTY_SPOT_SYMBOL || NIFTY_ORDER_SYMBOL_RE.test(s))
+      .slice(0, 10);
+
+    if (rawSymbols.length === 0) {
+      res.status(400).json({ ok: false, ltpMap: {}, error: 'No valid NIFTY symbol provided.' });
+      return;
+    }
+
+    try {
+      const qUrl = new URL(`${FYERS_API_HOST}/data/quotes`);
+      qUrl.searchParams.set('symbols', rawSymbols.join(','));
+      const qResp = await fyersFetch(qUrl.toString(), {
+        method: 'GET',
+        headers: {
+          Authorization: `${creds.clientId}:${tokenInfo.accessToken}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(5_000),
+      });
+      if (!qResp.ok) {
+        res.status(502).json({ ok: false, ltpMap: {}, error: `Fyers quotes HTTP ${qResp.status}` });
+        return;
+      }
+      const qJson = (await qResp.json()) as {
+        s?: string;
+        d?: Array<{ n?: string; s?: string; v?: { lp?: number } }>;
+      };
+      const ltpMap: Record<string, number> = {};
+      if (qJson.s === 'ok' && Array.isArray(qJson.d)) {
+        for (const item of qJson.d) {
+          const sym = String(item.n ?? '').trim().toUpperCase();
+          const lp = Number(item.v?.lp);
+          if (sym && item.s === 'ok' && Number.isFinite(lp) && lp > 0) {
+            ltpMap[sym] = round2(lp);
+          }
+        }
+      }
+      res.json({ ok: true, ltpMap, fetchedAt: Date.now() });
+    } catch {
+      res.status(502).json({ ok: false, ltpMap: {}, error: 'Quote request timed out.' });
+    }
+  });
+
+  /**
+   * POST /api/nifty/order
+   * Executes NIFTY ATM Option entry (BUY) or exit (SELL) in Paper mode or Live Fyers mode via existing proxy.
+   */
+  app.post('/api/nifty/order', async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const mode: 'paper' | 'live' = String(body.mode ?? 'paper').toLowerCase() === 'live' ? 'live' : 'paper';
+    const side = String(body.side ?? '').trim().toUpperCase();
+    const symbol = String(body.symbol ?? '').trim().toUpperCase();
+    const qty = Math.round(Number(body.qty));
+    const entryLtp = roundTick(Math.max(0.05, Number(body.price) || 0.05));
+    const slPoints = Math.max(0, Number(body.slPoints) || 0);
+    const tpPoints = Math.max(0, Number(body.tpPoints) || 0);
+
+    if (side !== 'BUY' && side !== 'SELL') {
+      res.status(400).json({ ok: false, error: 'Side must be BUY or SELL.' });
+      return;
+    }
+    if (!NIFTY_ORDER_SYMBOL_RE.test(symbol)) {
+      res.status(400).json({ ok: false, error: 'Invalid NIFTY option symbol format.' });
+      return;
+    }
+    if (!Number.isInteger(qty) || qty < 1 || qty > 15_000) {
+      res.status(400).json({ ok: false, error: 'Invalid NIFTY option quantity.' });
+      return;
+    }
+
+    if (mode === 'paper') {
+      res.json({
+        ok: true,
+        mode: 'paper',
+        brokerOrderId: `NSIM-${Math.floor(100000 + Math.random() * 899999)}`,
+        fillPrice: entryLtp,
+        message: `Paper ${side} ${qty} ${symbol} @ ₹${entryLtp.toFixed(2)}`,
+      });
+      return;
+    }
+
+    // Live mode safety checks
+    if (body.confirmLive !== true) {
+      res.status(400).json({ ok: false, error: 'Explicit live confirmation required.' });
+      return;
+    }
+    const creds = getFyersCredentials();
+    const tokenInfo = getActiveFyersToken(req);
+    if (tokenInfo.source === 'oauth' && !isAllowedRequestOrigin(req.headers.origin)) {
+      res.status(403).json({ ok: false, error: 'Forbidden origin for live NIFTY order.' });
+      return;
+    }
+    if (!creds.clientId || !tokenInfo.accessToken) {
+      res.status(400).json({ ok: false, error: 'Fyers is not connected.' });
+      return;
+    }
+
+    const payload: Record<string, unknown> = {
+      symbol,
+      qty,
+      type: 2, // Market order for instant execution on closed 5m Dual-SuperTrend signal / exit
+      side: side === 'BUY' ? 1 : -1,
+      productType: 'INTRADAY',
+      limitPrice: 0,
+      stopPrice: 0,
+      validity: 'DAY',
+      disclosedQty: 0,
+      offlineOrder: false,
+    };
+    if (side === 'BUY') {
+      if (slPoints >= 0.05) payload.stopLoss = roundTick(slPoints);
+      if (tpPoints >= 0.05) payload.takeProfit = roundTick(tpPoints);
+    }
+
+    try {
+      const fResp = await fyersFetch(`${FYERS_API_HOST}/api/v3/orders/sync`, {
+        method: 'POST',
+        headers: {
+          Authorization: `${creds.clientId}:${tokenInfo.accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+        signal: AbortSignal.timeout(12_000),
+      });
+      const data = (await fResp.json()) as { s?: string; id?: string; message?: string };
+      if (!fResp.ok || data.s !== 'ok') {
+        res.status(502).json({
+          ok: false,
+          error: data.message || `Fyers rejected NIFTY order (HTTP ${fResp.status})`,
+        });
+        return;
+      }
+      res.json({
+        ok: true,
+        mode: 'live',
+        brokerOrderId: data.id || 'OK',
+        fillPrice: entryLtp,
+        message: `Live Fyers ${side} ${qty} ${symbol} submitted (${data.id || 'OK'})`,
+      });
+    } catch {
+      res.status(502).json({ ok: false, error: 'Network error reaching Fyers order endpoint.' });
+    }
+  });
+
+  /**
+   * GET /api/nifty/option-history?symbol=NSE:NIFTY...
+   * Returns completed 5-minute OHLCV candles for a live Fyers NIFTY option contract.
+   */
+  app.get('/api/nifty/option-history', async (req: Request, res: Response) => {
+    const symbol = String(req.query.symbol ?? '').trim().toUpperCase();
+    if (!NIFTY_ORDER_SYMBOL_RE.test(symbol)) {
+      res.status(400).json({ ok: false, candles: [], error: 'Invalid NIFTY option symbol.' });
+      return;
+    }
+    const creds = getFyersCredentials();
+    const tokenInfo = getActiveFyersToken(req);
+    if (!creds.clientId || !tokenInfo.accessToken) {
+      res.status(400).json({
+        ok: false,
+        source: 'disconnected',
+        candles: [],
+        error: 'Connect Fyers for real live option candles.',
+      });
+      return;
+    }
+
+    const completedCutoffSec = getLastCompleted5mBoundarySec();
+    const rangeFromSec = completedCutoffSec - 7 * 24 * 60 * 60;
+    try {
+      const histUrl = new URL(`${FYERS_API_HOST}/data/history`);
+      histUrl.searchParams.set('symbol', symbol);
+      histUrl.searchParams.set('resolution', '5');
+      histUrl.searchParams.set('date_format', '0');
+      histUrl.searchParams.set('range_from', String(rangeFromSec));
+      histUrl.searchParams.set('range_to', String(completedCutoffSec));
+      histUrl.searchParams.set('cont_flag', '1');
+
+      const hResp = await fyersFetch(histUrl.toString(), {
+        method: 'GET',
+        headers: {
+          Authorization: `${creds.clientId}:${tokenInfo.accessToken}`,
+          Accept: 'application/json',
+        },
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!hResp.ok) {
+        res.status(502).json({ ok: false, candles: [], error: `Fyers option history HTTP ${hResp.status}` });
+        return;
+      }
+      const hJson = (await hResp.json()) as { s?: string; candles?: number[][] };
+      const parsed =
+        hJson.s === 'ok' && Array.isArray(hJson.candles)
+          ? filterCompletedNse5m(parseFyersHistoryCandles(hJson.candles), completedCutoffSec).slice(-120)
+          : [];
+      res.json({ ok: true, source: 'fyers', symbol, candles: parsed });
+    } catch {
+      res.status(502).json({ ok: false, candles: [], error: 'Option history timed out.' });
+    }
+  });
+
+  // 10-minute cache for historical NIFTY backtest datasets
+  const btSeriesCache = new Map<
+    string,
+    { expiresAt: number; candles: NiftyCandle[]; dataSource: NiftyBacktestReport['dataSource']; timeframeLabel: string; dataNote: string }
+  >();
+
+  async function fetchYahooNiftyRange(interval: '60m' | '5m', range: '1y' | '60d'): Promise<NiftyCandle[]> {
+    const url = `https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI?interval=${interval}&range=${range}`;
+    const resp = await fetch(url, {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(12_000),
+    });
+    if (!resp.ok) return [];
+    const json = (await resp.json()) as {
+      chart?: {
+        result?: Array<{
+          timestamp?: number[];
+          indicators?: {
+            quote?: Array<{
+              open?: (number | null)[];
+              high?: (number | null)[];
+              low?: (number | null)[];
+              close?: (number | null)[];
+              volume?: (number | null)[];
+            }>;
+          };
+        }>;
+      };
+    };
+    const r = json.chart?.result?.[0];
+    const tsList = r?.timestamp ?? [];
+    const q = r?.indicators?.quote?.[0];
+    if (!q || tsList.length === 0) return [];
+    const byTs = new Map<number, NiftyCandle>();
+    for (let i = 0; i < tsList.length; i++) {
+      const o = q.open?.[i];
+      const h = q.high?.[i];
+      const l = q.low?.[i];
+      const c = q.close?.[i];
+      if (o == null || h == null || l == null || c == null || c <= 0) continue;
+      const ts = Math.floor(tsList[i]);
+      const hm = formatIstHm(ts);
+      if (hm < '09:15' || hm > '15:30') continue;
+      byTs.set(ts, {
+        timestamp: ts,
+        dateStr: formatIstDate(ts),
+        timeHm: hm,
+        open: round2(o),
+        high: round2(h),
+        low: round2(l),
+        close: round2(c),
+        volume: Number(q.volume?.[i]) > 0 ? Number(q.volume?.[i]) : 0,
+      });
+    }
+    return Array.from(byTs.values()).sort((a, b) => a.timestamp - b.timestamp);
+  }
+
+  /**
+   * GET /api/nifty/backtest
+   * Runs last 1-year month-wise Dual-SuperTrend backtest using ATM+1 strike (default).
+   * Uses 4 chunked Fyers 5m calls (full 1 year!) when connected, or Yahoo ^NSEI 1Y 60m / 60D 5m fallback.
+   */
+  app.get('/api/nifty/backtest', async (req: Request, res: Response) => {
+    const rawTf = String(req.query.timeframe ?? '1y').trim().toLowerCase();
+    const rawStrikeMode = String(req.query.strikeMode ?? 'ATM+1').trim().toUpperCase();
+    const strikeMode: NiftyStrikeMode =
+      rawStrikeMode === 'ATM' || rawStrikeMode === 'ITM-1' ? rawStrikeMode : 'ATM+1';
+    const lots = Math.max(1, Math.min(20, Math.round(Number(req.query.lots) || 1)));
+    const slPoints = Math.max(5, Math.min(150, Number(req.query.slPoints) || 20));
+    const targetPoints = Math.max(10, Math.min(300, Number(req.query.targetPoints) || 40));
+    const trailingSlEnabled = String(req.query.trailingSl ?? '1') !== '0';
+    const useVolumeFilter = String(req.query.useVolumeFilter ?? '1') !== '0';
+    const useVwapFilter = String(req.query.useVwapFilter ?? '1') !== '0';
+    const includeCharges = String(req.query.includeCharges ?? '1') !== '0';
+    const maxTradesPerDay = Math.max(1, Math.min(10, Math.round(Number(req.query.maxTradesPerDay) || 3)));
+    const windowStartHm = String(req.query.windowStartHm ?? '09:20');
+    const windowEndHm = String(req.query.windowEndHm ?? '15:00');
+    const squareOffHm = String(req.query.squareOffHm ?? '15:15');
+
+    const { lotSize } = await resolveFrontMonthNiftyFuturesSymbol();
+    const creds = getFyersCredentials();
+    const tokenInfo = getActiveFyersToken(req);
+    const hasFyers = Boolean(creds.clientId && tokenInfo.accessToken);
+
+    const cacheKey = `${hasFyers ? 'fyers' : 'yahoo'}:${rawTf}`;
+    let dataset = btSeriesCache.get(cacheKey);
+    if (!dataset || dataset.expiresAt < Date.now()) {
+      let candles: NiftyCandle[] = [];
+      let dataSource: NiftyBacktestReport['dataSource'] = 'yahoo_60m_1y';
+      let timeframeLabel = '1 Year · 60-Min Bars (Yahoo ^NSEI)';
+      let dataNote = 'Using 12 months of Yahoo Finance ^NSEI 60-minute candles with modeled ATM+1 weekly option delta/theta. Connect Fyers for real 5-minute 1-year candles.';
+
+      if (hasFyers && rawTf !== '60d_5m') {
+        const endSec = getLastCompleted5mBoundarySec();
+        const chunkDays = 91;
+        const collected: NiftyCandle[] = [];
+        for (let i = 3; i >= 0; i--) {
+          const toSec = endSec - i * chunkDays * 86400;
+          const fromSec = toSec - chunkDays * 86400;
+          try {
+            const histUrl = new URL(`${FYERS_API_HOST}/data/history`);
+            histUrl.searchParams.set('symbol', NIFTY_SPOT_SYMBOL);
+            histUrl.searchParams.set('resolution', '5');
+            histUrl.searchParams.set('date_format', '0');
+            histUrl.searchParams.set('range_from', String(fromSec));
+            histUrl.searchParams.set('range_to', String(toSec));
+            histUrl.searchParams.set('cont_flag', '1');
+            const hResp = await fyersFetch(histUrl.toString(), {
+              method: 'GET',
+              headers: {
+                Authorization: `${creds.clientId}:${tokenInfo.accessToken}`,
+                Accept: 'application/json',
+              },
+              signal: AbortSignal.timeout(10_000),
+            });
+            if (hResp.ok) {
+              const hJson = (await hResp.json()) as { s?: string; candles?: number[][] };
+              if (hJson.s === 'ok' && Array.isArray(hJson.candles)) {
+                collected.push(...filterCompletedNse5m(parseFyersHistoryCandles(hJson.candles), endSec));
+              }
+            }
+          } catch {
+            // Continue with remaining chunks
+          }
+        }
+        if (collected.length > 500) {
+          const dedup = new Map(collected.map((c) => [c.timestamp, c]));
+          candles = Array.from(dedup.values()).sort((a, b) => a.timestamp - b.timestamp);
+          dataSource = 'fyers_5m_1y';
+          timeframeLabel = '1 Year · Real 5-Min Bars (Fyers)';
+          dataNote = 'Powered by 1 full year of real Fyers NSE:NIFTY50-INDEX 5-minute completed candles with modeled ATM+1 weekly option delta/theta and statutory charges.';
+        }
+      }
+
+      if (candles.length === 0) {
+        try {
+          if (rawTf === '60d_5m') {
+            candles = await fetchYahooNiftyRange('5m', '60d');
+            dataSource = 'yahoo_5m_60d';
+            timeframeLabel = 'Last 60 Days · 5-Min Bars (Yahoo ^NSEI)';
+            dataNote = 'Using last 60 days of Yahoo Finance ^NSEI 5-minute candles with modeled ATM+1 weekly option delta/theta.';
+          } else {
+            candles = await fetchYahooNiftyRange('60m', '1y');
+            dataSource = 'yahoo_60m_1y';
+            timeframeLabel = '1 Year · 60-Min Bars (Yahoo ^NSEI)';
+            dataNote = 'Using last 12 months of Yahoo Finance ^NSEI 60-minute candles with modeled ATM+1 weekly option delta/theta. Connect Fyers for real 1-year 5-minute bars.';
+          }
+        } catch {
+          res.status(502).json({ ok: false, error: 'Failed to load historical NIFTY candles.' });
+          return;
+        }
+      }
+
+      if (candles.length < 50) {
+        res.status(502).json({ ok: false, error: 'Insufficient historical NIFTY candles returned.' });
+        return;
+      }
+
+      dataset = {
+        expiresAt: Date.now() + 10 * 60 * 1000,
+        candles,
+        dataSource,
+        timeframeLabel,
+        dataNote,
+      };
+      btSeriesCache.set(cacheKey, dataset);
+    }
+
+    const report = runNiftyBacktest(
+      dataset.candles,
+      {
+        strikeMode,
+        lotSize,
+        lots,
+        slPoints,
+        targetPoints,
+        trailingSlEnabled,
+        useVolumeFilter,
+        useVwapFilter,
+        maxTradesPerDay,
+        windowStartHm,
+        windowEndHm,
+        squareOffHm,
+        includeCharges,
+      },
+      {
+        dataSource: dataset.dataSource,
+        timeframeLabel: dataset.timeframeLabel,
+        dataNote: dataset.dataNote,
+      }
+    );
+
+    res.json(report);
+  });
+}

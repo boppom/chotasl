@@ -48,6 +48,7 @@ function buildAlertFromSnapshot(
     candleVolume: sig.candleVolume,
     prevLowestVolume: sig.prevDayLowestVolume,
     triggerPrice: sig.triggerPrice,
+    currentSpot: snap.currentPrice > 0 ? Number(snap.currentPrice.toFixed(2)) : undefined,
     stopLoss: sig.stopLoss,
     slPoints: sig.slPoints,
     targetPrice: sig.targetPrice,
@@ -235,6 +236,12 @@ export function PreparedLimitOrdersPanel({
               (!o.signalCandleTime || o.signalCandleTime === sig.candleTime)
           );
 
+          const alreadyCrossed =
+            snap.currentPrice > 0 &&
+            (scan.bias === 'SHORT'
+              ? snap.currentPrice <= sig.triggerPrice
+              : snap.currentPrice >= sig.triggerPrice);
+
           return (
             <div
               key={`${snap.ticker}-${sig.candleTime}`}
@@ -268,6 +275,10 @@ export function PreparedLimitOrdersPanel({
                     <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
                     {matchingOrder.mode === 'live' ? 'LIVE PENDING' : 'PAPER PENDING'}
                   </span>
+                ) : alreadyCrossed ? (
+                  <span className="text-[11px] font-mono font-semibold text-amber-700 dark:text-amber-400">
+                    LIMIT + SLIP READY
+                  </span>
                 ) : (
                   <span className="text-[11px] font-mono font-semibold text-indigo-700 dark:text-indigo-300">
                     SL-LIMIT READY
@@ -277,12 +288,15 @@ export function PreparedLimitOrdersPanel({
 
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 pt-2 border-t border-slate-100 dark:border-slate-800 text-[11px] font-mono tabular-nums">
                 <div>
-                  <div className="text-[10px] text-slate-400">Trigger (Est. Opt)</div>
+                  <div className="text-[10px] text-slate-400">
+                    {alreadyCrossed ? 'Entry (Spot Crossed)' : 'Trigger (Est. Opt)'}
+                  </div>
                   <div className="font-bold text-slate-900 dark:text-white">
                     ₹{opt.entryPremium.toFixed(2)}
                   </div>
                   <div className="text-[10px] text-slate-500">
-                    Spot ₹{sig.triggerPrice.toFixed(2)}
+                    Trig ₹{sig.triggerPrice.toFixed(2)}
+                    {snap.currentPrice > 0 ? ` · LTP ₹${snap.currentPrice.toFixed(2)}` : ''}
                   </div>
                 </div>
                 <div>

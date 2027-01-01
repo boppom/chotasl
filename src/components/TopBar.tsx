@@ -14,6 +14,7 @@ interface TopBarProps {
 
 const NAV_ITEMS: { id: AppTab; label: string }[] = [
   { id: 'live', label: 'Live Scanner' },
+  { id: 'nifty', label: 'NIFTY 50 Algo' },
   { id: 'alerts', label: 'Alerts' },
   { id: 'backtest', label: 'Backtest' },
   { id: 'fyers', label: 'Orders' },

@@ -139,6 +139,7 @@ export function StockDetailView({
     candleVolume: sig?.candleVolume,
     prevLowestVolume: sig?.prevDayLowestVolume,
     triggerPrice: Number(entry.toFixed(2)),
+    currentSpot: snapshot.currentPrice > 0 ? Number(snapshot.currentPrice.toFixed(2)) : undefined,
     stopLoss: Number(sl.toFixed(2)),
     slPoints: slDist > 0 ? Number(slDist.toFixed(2)) : undefined,
     targetPrice: Number(target.toFixed(2)),

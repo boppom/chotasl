@@ -6,6 +6,7 @@ import {
   ClipboardList,
   Code2,
   PlayCircle,
+  TrendingUp,
   X,
 } from 'lucide-react';
 import { AlertsView } from './components/AlertsView';
@@ -13,6 +14,7 @@ import { BacktestView } from './components/BacktestView';
 import { CliPreviewView } from './components/CliPreviewView';
 import { CodeStudioView } from './components/CodeStudioView';
 import { LiveScannerView } from './components/LiveScannerView';
+import { NiftyScreenerTab } from './components/NiftyScreenerTab';
 import { OrdersLedgerView } from './components/OrdersLedgerView';
 import { ReplayDeskView } from './components/ReplayDeskView';
 import { StrategyLogicView } from './components/StrategyLogicView';
@@ -666,6 +668,7 @@ export default function App() {
               ? snap.activeSignal?.prevDayLowestVolume
               : undefined,
           triggerPrice: Number(entry.toFixed(2)),
+          currentSpot: snap.currentPrice > 0 ? Number(snap.currentPrice.toFixed(2)) : undefined,
           stopLoss: Number(sl.toFixed(2)),
           slPoints: slDist > 0 ? Number(slDist.toFixed(2)) : undefined,
           targetPrice: Number(target.toFixed(2)),
@@ -867,6 +870,8 @@ export default function App() {
           />
         )}
 
+        {activeTab === 'nifty' && <NiftyScreenerTab fyersStatus={fyersStatus} />}
+
         {activeTab === 'alerts' && (
           <AlertsView
             alerts={effectiveAlerts}
@@ -973,11 +978,12 @@ export default function App() {
       {/* Mobile Fixed Thumb-Zone Bottom Tab Bar (< md) */}
       <nav
         aria-label="Mobile bottom navigation"
-        className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-[60px] bg-white/95 dark:bg-slate-950/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-6 items-center"
+        className="md:hidden fixed bottom-0 left-0 right-0 z-40 h-[60px] bg-white/95 dark:bg-slate-950/95 backdrop-blur-md border-t border-slate-200 dark:border-slate-800 grid grid-cols-7 items-center"
       >
         {(
           [
             { id: 'live', label: 'Live', Icon: Activity },
+            { id: 'nifty', label: 'NIFTY', Icon: TrendingUp },
             { id: 'alerts', label: 'Alerts', Icon: Bell },
             { id: 'backtest', label: 'Test', Icon: BarChart3 },
             { id: 'fyers', label: 'Orders', Icon: ClipboardList },

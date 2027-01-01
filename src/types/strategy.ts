@@ -10,6 +10,7 @@ export type RunMode = 'live' | 'backtest';
 
 export type AppTab =
   | 'live'
+  | 'nifty'
   | 'alerts'
   | 'backtest'
   | 'fyers'
@@ -193,6 +194,7 @@ export interface TradeAlert {
   candleVolume?: number;
   prevLowestVolume?: number;
   triggerPrice?: number;
+  currentSpot?: number;
   stopLoss?: number;
   slPoints?: number;
   targetPrice?: number;

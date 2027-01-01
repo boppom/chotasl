@@ -42,11 +42,8 @@ import {
   formatOptionCopyText,
   getIstTodayUtcMs,
 } from '../src/lib/atmStrike.js';
-import {
-  getLiveUnderlyingExpiryMeta,
-  lookupLiveOptionContract,
-  resolveStrikeChoicesFromMeta,
-} from './fyersMaster.js';
+import { lookupLiveOptionContract, getLiveUnderlyingExpiryMeta, resolveStrikeChoicesFromMeta } from './fyersMaster.js';
+import { registerNiftyRoutes } from './niftyMarketData.js';
 import { estimateBlackScholesOption, getEstimatedLotSize, getNextMonthlyExpiry } from '../src/lib/optionPricing.js';
 import { evaluateStockReplay } from '../src/lib/replayEngine.js';
 import {
@@ -644,6 +641,7 @@ function buildAlertsFromSnapshot(
             : undefined
           : undefined,
       triggerPrice: Number(resolvedEntry.toFixed(2)),
+      currentSpot: snap.currentPrice > 0 ? Number(snap.currentPrice.toFixed(2)) : undefined,
       stopLoss: Number(resolvedSl.toFixed(2)),
       slPoints: slDist > 0 ? Number(slDist.toFixed(2)) : undefined,
       targetPrice: Number(resolvedTarget.toFixed(2)),
@@ -1923,18 +1921,35 @@ export function createApiApp() {
         Number.isFinite(stockSlDistRaw) && stockSlDistRaw > 0 ? stockSlDistRaw : spotRaw * 0.005;
       const tgtDist =
         Number.isFinite(stockTgtDistRaw) && stockTgtDistRaw > 0 ? stockTgtDistRaw : slDist * 2;
-      // For pre-staged alert-candle SL-Limit orders, project trigger premium above current LTP using spot distance × delta
+      // For pre-staged alert-candle SL-Limit orders, project trigger premium strictly above live LTP/Ask
+      // using the directional remaining spot distance × |delta| (never below current LTP).
+      const liveAsk =
+        typeof liveQuote.ask === 'number' && liveQuote.ask > 0 ? liveQuote.ask : 0;
+      const liveRefPrem = roundTick(Math.max(baseLtp, liveAsk));
+      const minTriggerBuf = Math.max(0.1, roundTick(liveRefPrem * 0.002));
+      const isAlertSlLimit = sourceKind === 'ALERT_CANDLE' && orderType === 'STOP_LIMIT';
+      const hasCurrentSpot = Number.isFinite(currentSpotRaw) && currentSpotRaw > 0;
+      const isBearishOpt = optionType === 'PE';
+      const spotAlreadyCrossed =
+        isAlertSlLimit &&
+        hasCurrentSpot &&
+        (isBearishOpt ? currentSpotRaw <= spotRaw : currentSpotRaw >= spotRaw);
+      if (spotAlreadyCrossed) {
+        res.status(400).json({
+          ok: false,
+          error: `Spot (₹${currentSpotRaw.toFixed(2)}) already crossed the alert candle level (₹${spotRaw.toFixed(2)}). Use LIMIT + Slip instead of BUY SL-Limit (trigger would be below LTP).`,
+        });
+        return;
+      }
       const moveToTriggerSpot =
-        sourceKind === 'ALERT_CANDLE' &&
-        orderType === 'STOP_LIMIT' &&
-        Number.isFinite(currentSpotRaw) &&
-        currentSpotRaw > 0
-          ? Math.max(0, Math.abs(spotRaw - currentSpotRaw))
+        isAlertSlLimit && hasCurrentSpot
+          ? isBearishOpt
+            ? Math.max(0, currentSpotRaw - spotRaw)
+            : Math.max(0, spotRaw - currentSpotRaw)
           : 0;
-      const projectedTriggerLtp =
-        moveToTriggerSpot > 0
-          ? roundTick(Math.max(baseLtp + 0.05, baseLtp + moveToTriggerSpot * absDelta))
-          : baseLtp;
+      const projectedTriggerLtp = isAlertSlLimit
+        ? roundTick(Math.max(liveRefPrem + minTriggerBuf, baseLtp + moveToTriggerSpot * absDelta))
+        : baseLtp;
       const optSlPts = roundTick(
         Math.min(
           Math.max(0.05, projectedTriggerLtp - 0.05),
@@ -1960,6 +1975,34 @@ export function createApiApp() {
           error: `Option premium too low (₹${entryPrice.toFixed(2)}) to attach valid SL.`,
         });
         return;
+      }
+    }
+
+    // Server-side guard for manual live BUY SL-Limit option orders: refuse triggers at or below live Fyers LTP/Ask
+    if (
+      !useLiveQuote &&
+      requestedMode === 'live' &&
+      isOption &&
+      orderType === 'STOP_LIMIT' &&
+      side === 'BUY' &&
+      resolvedLiveSymbol &&
+      credsPre.clientId &&
+      tokenPre.accessToken
+    ) {
+      const qMap = await fetchFyersDirectQuotes([resolvedLiveSymbol], credsPre, tokenPre.accessToken);
+      const directQ = qMap.get(resolvedLiveSymbol.toUpperCase());
+      if (directQ && directQ.lp > 0) {
+        const liveRef = roundTick(
+          Math.max(directQ.lp, directQ.ask && directQ.ask > 0 ? directQ.ask : 0)
+        );
+        const minBuf = Math.max(0.1, roundTick(liveRef * 0.002));
+        if (entryPrice <= liveRef) {
+          res.status(400).json({
+            ok: false,
+            error: `BUY SL-Limit trigger (₹${roundTick(entryPrice).toFixed(2)}) is at or below live Fyers LTP/Ask (₹${liveRef.toFixed(2)}). Raise trigger to ≥ ₹${roundTick(liveRef + minBuf).toFixed(2)} or switch to Limit + Slip.`,
+          });
+          return;
+        }
       }
     }
 
@@ -2815,6 +2858,12 @@ export function createApiApp() {
 
     scanCache.set(cacheKey, { data: payload, expiresAt: Date.now() + SCAN_CACHE_MS });
     res.json(payload);
+  });
+
+  registerNiftyRoutes(app, {
+    getFyersCredentials,
+    getActiveFyersToken,
+    fyersFetch: (url, init) => fyersFetch(url, init as never),
   });
 
   app.all('/api/*', (_req: Request, res: Response) => {
