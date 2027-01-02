@@ -4,7 +4,9 @@ import {
   AlertTriangle,
   ArrowDownRight,
   ArrowUpRight,
+  Check,
   CheckCircle2,
+  Copy,
   Pause,
   Play,
   RefreshCw,
@@ -13,7 +15,7 @@ import {
   Square,
   Trash2,
 } from 'lucide-react';
-import { computeNiftyIndicators, type NiftyCandle } from '../lib/niftyIndicators';
+import { computeNiftyIndicators, type NiftyCandle, type NiftyIndicatorPoint } from '../lib/niftyIndicators';
 import {
   DEFAULT_NIFTY_CONFIG,
   collectNiftySessionAlerts,
@@ -27,6 +29,7 @@ import {
   type NiftyLogEntry,
   type NiftyMarketPayload,
   type NiftyStrikeMode,
+  type NiftyTimeframe,
 } from '../lib/niftyScreenerEngine';
 import { buildEstimatedOptionCandles } from '../lib/niftyBacktestEngine';
 import { NiftyCandleChart } from './NiftyCandleChart';
@@ -89,7 +92,11 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
 
   const [isRunning, setIsRunning] = useState(false);
   const [liveConfirmed, setLiveConfirmed] = useState(false);
+  const [timeframe, setTimeframe] = useState<NiftyTimeframe>('5m');
   const [data, setData] = useState<NiftyMarketPayload | null>(null);
+  const [crossData, setCrossData] = useState<NiftyMarketPayload | null>(null);
+  const [crossLoading, setCrossLoading] = useState(false);
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activePosition, setActivePosition] = useState<NiftyActivePosition | null>(null);
@@ -133,6 +140,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
   });
 
   const spotFormingRef = useRef<NiftyCandle | null>(null);
+  const crossFormingRef = useRef<NiftyCandle | null>(null);
   const optFormingRef = useRef<{ symbol: string; candle: NiftyCandle } | null>(null);
   const lastEvaluatedCandleRef = useRef<string>('');
   const lastAutoTriggeredKeyRef = useRef<string>('');
@@ -217,31 +225,50 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
   const fetchMarketData = useCallback(async () => {
     setLoading(true);
     setError(null);
+    const otherTf: NiftyTimeframe = timeframe === '5m' ? '15m' : '5m';
+    setCrossLoading(true);
     try {
       const params = new URLSearchParams({
+        timeframe,
         useFuturesProxy: config.useFuturesProxy ? '1' : '0',
         strikeMode: config.strikeMode,
       });
       if (config.selectedExpiry) {
         params.set('expiryTs', config.selectedExpiry);
       }
-      const resp = await fetch(`/api/nifty/data?${params.toString()}`, {
-        credentials: 'include',
+      const crossParams = new URLSearchParams({
+        timeframe: otherTf,
+        useFuturesProxy: config.useFuturesProxy ? '1' : '0',
+        strikeMode: config.strikeMode,
+        skipChain: '1',
       });
-      const json = (await resp.json()) as NiftyMarketPayload & { error?: string };
-      if (!resp.ok || !json.ok) {
-        setError(json.error || `Failed to load NIFTY data (HTTP ${resp.status}).`);
+      const [primaryResp, crossResp] = await Promise.all([
+        fetch(`/api/nifty/data?${params.toString()}`, { credentials: 'include' }),
+        fetch(`/api/nifty/data?${crossParams.toString()}`, { credentials: 'include' }).catch(() => null),
+      ]);
+      const json = (await primaryResp.json()) as NiftyMarketPayload & { error?: string };
+      if (!primaryResp.ok || !json.ok) {
+        setError(json.error || `Failed to load NIFTY data (HTTP ${primaryResp.status}).`);
         return;
       }
       setData(json);
+      if (crossResp && crossResp.ok) {
+        const crossJson = (await crossResp.json()) as NiftyMarketPayload;
+        if (crossJson.ok) setCrossData(crossJson);
+      }
     } catch {
       setError('Network error loading NIFTY 50 data.');
     } finally {
       setLoading(false);
+      setCrossLoading(false);
     }
-  }, [config.useFuturesProxy, config.selectedExpiry, config.strikeMode]);
+  }, [timeframe, config.useFuturesProxy, config.selectedExpiry, config.strikeMode]);
 
   useEffect(() => {
+    lastEvaluatedCandleRef.current = '';
+    spotFormingRef.current = null;
+    crossFormingRef.current = null;
+    optFormingRef.current = null;
     void fetchMarketData();
     const pollMs = data?.marketOpen ? 10_000 : 30_000;
     const timer = window.setInterval(() => {
@@ -251,7 +278,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
     return () => window.clearInterval(timer);
   }, [fetchMarketData, data?.marketOpen]);
 
-  // Live option candlestick chart (real Fyers 5m option candles when connected, else estimated from spot candles)
+  // Live option candlestick chart (real Fyers option candles when connected, else estimated from spot candles)
   const activeOptionLeg = optionChartSide === 'CE' ? data?.recommendedCe : data?.recommendedPe;
   const activeOptionSymbol = activeOptionLeg?.symbol ?? null;
   const activeOptionLtp = activeOptionLeg?.ltp;
@@ -280,7 +307,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
 
     let cancelled = false;
     setOptChartLoading(true);
-    const params = new URLSearchParams({ symbol: activeOptionSymbol });
+    const params = new URLSearchParams({ symbol: activeOptionSymbol, timeframe });
     fetch(`/api/nifty/option-history?${params.toString()}`, { credentials: 'include' })
       .then((r) => (r.ok ? r.json() : null))
       .then((json: { ok?: boolean; candles?: NiftyCandle[] } | null) => {
@@ -305,6 +332,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
   }, [
     data?.candles,
     data?.lastClosedCandleTime,
+    timeframe,
     optionChartSide,
     config.strikeMode,
     activeOptionSymbol,
@@ -358,17 +386,19 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
     activeOptionLtp ??
     (optChartCandles.length > 0 ? optChartCandles[optChartCandles.length - 1].close : 0);
 
-  // Append a live forming 5m candle strictly for visual chart display (signals stay strictly on closed bars!)
+  // Append a live forming candle strictly for visual chart display (signals stay strictly on closed bars!)
+  const barDurationSec = timeframe === '15m' ? 900 : 300;
   const buildWithFormingBar = (
     closedCandles: NiftyCandle[],
     ltp: number,
-    prevRef: NiftyCandle | null
+    prevRef: NiftyCandle | null,
+    bucketSec: number = barDurationSec
   ): { candles: NiftyCandle[]; forming: NiftyCandle | null } => {
     if (closedCandles.length === 0 || !data?.marketOpen || ltp <= 0) {
       return { candles: closedCandles, forming: null };
     }
     const last = closedCandles[closedCandles.length - 1];
-    const nowBucket = Math.floor(Date.now() / 1000 / 300) * 300;
+    const nowBucket = Math.floor(Date.now() / 1000 / bucketSec) * bucketSec;
     if (nowBucket <= last.timestamp) {
       return { candles: closedCandles, forming: null };
     }
@@ -416,7 +446,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
     spotFormingRef.current = res.forming;
     return res.candles;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [data?.candles, data?.marketOpen, effectiveSpotLtp]);
+  }, [data?.candles, data?.marketOpen, effectiveSpotLtp, barDurationSec]);
 
   const spotDisplayIndicators = useMemo(() => {
     if (spotDisplayCandles.length === 0) return [];
@@ -430,7 +460,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
     optFormingRef.current = res.forming ? { symbol: symKey, candle: res.forming } : null;
     return res.candles;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [optChartCandles, data?.marketOpen, effectiveOptLtp, activeOptionSymbol, optionChartSide]);
+  }, [optChartCandles, data?.marketOpen, effectiveOptLtp, activeOptionSymbol, optionChartSide, barDurationSec]);
 
   const optDisplayIndicators = useMemo(() => {
     if (optDisplayCandles.length === 0) return [];
@@ -460,6 +490,186 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
       ),
     [indicatorPoints, config, activePosition, tradesToday, effectiveSpotLtp]
   );
+
+  // Companion timeframe (5m <-> 15m) indicator evaluation for Dual-ST Cross-Check
+  const companionTf: NiftyTimeframe = timeframe === '5m' ? '15m' : '5m';
+  const crossBarDurationSec = companionTf === '15m' ? 900 : 300;
+  const crossIndicatorPoints = useMemo(() => {
+    if (!crossData?.candles || crossData.candles.length === 0) return [];
+    return computeNiftyIndicators(crossData.candles);
+  }, [crossData?.candles]);
+
+  const crossDisplayCandles = useMemo(() => {
+    const res = buildWithFormingBar(
+      crossData?.candles ?? [],
+      effectiveSpotLtp,
+      crossFormingRef.current,
+      crossBarDurationSec
+    );
+    crossFormingRef.current = res.forming;
+    return res.candles;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [crossData?.candles, data?.marketOpen, effectiveSpotLtp, crossBarDurationSec]);
+
+  const crossDisplayIndicators = useMemo(() => {
+    if (crossDisplayCandles.length === 0) return [];
+    return computeNiftyIndicators(crossDisplayCandles);
+  }, [crossDisplayCandles]);
+
+  const crossEvaluation = useMemo(
+    () =>
+      evaluateLatestNiftyCandle(
+        crossIndicatorPoints,
+        config,
+        Boolean(activePosition),
+        tradesToday,
+        effectiveSpotLtp || undefined
+      ),
+    [crossIndicatorPoints, config, activePosition, tradesToday, effectiveSpotLtp]
+  );
+
+  const chart5m =
+    timeframe === '5m'
+      ? {
+          candles: spotDisplayCandles,
+          indicators: spotDisplayIndicators,
+          source: data?.source ?? 'yahoo_fallback',
+          armedSetup: evaluation.armedSetup,
+        }
+      : {
+          candles: crossDisplayCandles,
+          indicators: crossDisplayIndicators,
+          source: crossData?.source ?? data?.source ?? 'yahoo_fallback',
+          armedSetup: crossEvaluation.armedSetup,
+        };
+  const chart15m =
+    timeframe === '15m'
+      ? {
+          candles: spotDisplayCandles,
+          indicators: spotDisplayIndicators,
+          source: data?.source ?? 'yahoo_fallback',
+          armedSetup: evaluation.armedSetup,
+        }
+      : {
+          candles: crossDisplayCandles,
+          indicators: crossDisplayIndicators,
+          source: crossData?.source ?? data?.source ?? 'yahoo_fallback',
+          armedSetup: crossEvaluation.armedSetup,
+        };
+
+  const summarizeTfSt = useCallback(
+    (
+      tfLabel: NiftyTimeframe,
+      pts: NiftyIndicatorPoint[],
+      ev: ReturnType<typeof evaluateLatestNiftyCandle>
+    ) => {
+      const last = pts.at(-1) ?? null;
+      const st12 = last?.st12_1Dir ?? null;
+      const st14 = last?.st14_2Dir ?? null;
+      const alignment: 'BULLISH' | 'BEARISH' | 'MIXED' =
+        st12 === 1 && st14 === 1 ? 'BULLISH' : st12 === -1 && st14 === -1 ? 'BEARISH' : 'MIXED';
+
+      // Find latest Dual-ST alignment flip bar for clear trader context
+      let lastFlip: { side: 'CE' | 'PE'; timeHm: string; dateStr: string; price: number } | null = null;
+      for (let i = pts.length - 1; i >= 1; i--) {
+        const cur = pts[i];
+        const prev = pts[i - 1];
+        const curBull = cur.st12_1Dir === 1 && cur.st14_2Dir === 1;
+        const prevBull = prev.st12_1Dir === 1 && prev.st14_2Dir === 1;
+        const curBear = cur.st12_1Dir === -1 && cur.st14_2Dir === -1;
+        const prevBear = prev.st12_1Dir === -1 && prev.st14_2Dir === -1;
+        if (curBull && !prevBull) {
+          lastFlip = { side: 'CE', timeHm: cur.candle.timeHm, dateStr: cur.candle.dateStr, price: cur.candle.close };
+          break;
+        }
+        if (curBear && !prevBear) {
+          lastFlip = { side: 'PE', timeHm: cur.candle.timeHm, dateStr: cur.candle.dateStr, price: cur.candle.close };
+          break;
+        }
+      }
+
+      let stBuyBadge = 'ST WAIT';
+      let stBuyTone: 'ce' | 'pe' | 'wait' = 'wait';
+      if (ev.signal === 'BUY_CE') {
+        stBuyBadge = 'ST BUY CE';
+        stBuyTone = 'ce';
+      } else if (ev.signal === 'BUY_PE') {
+        stBuyBadge = 'ST BUY PE';
+        stBuyTone = 'pe';
+      } else if (ev.armedSetup?.side === 'CE') {
+        stBuyBadge = 'ST ARMED CE';
+        stBuyTone = 'ce';
+      } else if (ev.armedSetup?.side === 'PE') {
+        stBuyBadge = 'ST ARMED PE';
+        stBuyTone = 'pe';
+      } else if (alignment === 'BULLISH') {
+        stBuyBadge = 'ST BULLISH (CE)';
+        stBuyTone = 'ce';
+      } else if (alignment === 'BEARISH') {
+        stBuyBadge = 'ST BEARISH (PE)';
+        stBuyTone = 'pe';
+      }
+
+      return {
+        tf: tfLabel,
+        close: last?.candle.close ?? null,
+        barTime: last ? `${last.candle.dateStr} ${last.candle.timeHm}` : '—',
+        barHm: last?.candle.timeHm ?? '—',
+        st12,
+        st14,
+        st12Val: last?.st12_1 ?? null,
+        st14Val: last?.st14_2 ?? null,
+        alignment,
+        lastFlip,
+        stBuyBadge,
+        stBuyTone,
+        armedSide: ev.armedSetup?.side ?? null,
+        armedPrice: ev.armedSetup?.triggerPrice ?? null,
+        reason: ev.reason,
+      };
+    },
+    []
+  );
+
+  const primaryTfSummary = useMemo(
+    () => summarizeTfSt(timeframe, indicatorPoints, evaluation),
+    [summarizeTfSt, timeframe, indicatorPoints, evaluation]
+  );
+  const companionTfSummary = useMemo(
+    () => summarizeTfSt(companionTf, crossIndicatorPoints, crossEvaluation),
+    [summarizeTfSt, companionTf, crossIndicatorPoints, crossEvaluation]
+  );
+  const tf5Summary = timeframe === '5m' ? primaryTfSummary : companionTfSummary;
+  const tf15Summary = timeframe === '15m' ? primaryTfSummary : companionTfSummary;
+  const mtfAlignment: 'CE' | 'PE' | 'WAIT' =
+    tf5Summary.alignment === 'BULLISH' && tf15Summary.alignment === 'BULLISH'
+      ? 'CE'
+      : tf5Summary.alignment === 'BEARISH' && tf15Summary.alignment === 'BEARISH'
+        ? 'PE'
+        : 'WAIT';
+
+  const copyStrikeText = useCallback(async (key: string, text: string) => {
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(text);
+      } else {
+        const el = document.createElement('textarea');
+        el.value = text;
+        el.style.position = 'fixed';
+        el.style.opacity = '0';
+        document.body.appendChild(el);
+        el.select();
+        document.execCommand('copy');
+        document.body.removeChild(el);
+      }
+      setCopiedKey(key);
+      window.setTimeout(() => {
+        setCopiedKey((prev) => (prev === key ? null : prev));
+      }, 1800);
+    } catch {
+      setError(`Could not copy "${text}" automatically. Select and copy manually.`);
+    }
+  }, []);
 
   const optionChartPricesByTime = useMemo(() => {
     const map: Record<string, number> = {};
@@ -914,7 +1124,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
     };
   }, [activePosition, fyersStatus?.configured, latestPoint, config, executeExit]);
 
-  // Evaluate every newly closed 5m candle (log reason & auto-enter when Running)
+  // Evaluate every newly closed candle (log reason & auto-enter when Running)
   useEffect(() => {
     if (!data?.lastClosedCandleTime || indicatorPoints.length < 30) return;
     if (data.lastClosedCandleTime === lastEvaluatedCandleRef.current) return;
@@ -935,7 +1145,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
         appendLog({
           candleTime: evaluation.candleTime,
           action: 'INFO',
-          message: `Closed 5m candle checked — holding ${activePosition.optionSymbol} (SL ₹${check.updatedSlPrice.toFixed(2)}, Tgt ₹${activePosition.targetPrice.toFixed(2)}).`,
+          message: `Closed ${timeframe} candle checked — holding ${activePosition.optionSymbol} (SL ₹${check.updatedSlPrice.toFixed(2)}, Tgt ₹${activePosition.targetPrice.toFixed(2)}).`,
         });
       }
       return;
@@ -1102,17 +1312,35 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
               NIFTY 50 Index Algo
             </h1>
             <span className="font-mono text-[11px] font-semibold text-blue-700 dark:text-sky-400">
-              Dual-SuperTrend (12,1 &amp; 14,2) · 5m Closed
+              Dual-SuperTrend (12,1 &amp; 14,2) · {timeframe} Closed
             </span>
           </div>
           <p className="text-xs text-slate-500 dark:text-slate-400">
             {data
-              ? `Source: ${data.source === 'fyers' ? 'Fyers API v3 Live' : 'Yahoo ^NSEI Fallback'} · Vol: ${data.volumeSource === 'futures_proxy' ? `Futures Proxy (${data.futuresSymbol})` : data.volumeSource === 'index' ? 'Index' : 'Unavailable'} · ${data.candles.length} closed 5m bars · Updated ${data.fetchedAtIst}`
-              : 'Loading NSE:NIFTY50-INDEX completed 5-minute candles…'}
+              ? `Source: ${data.source === 'fyers' ? 'Fyers API v3 Live' : 'Yahoo ^NSEI Fallback'} · Vol: ${data.volumeSource === 'futures_proxy' ? `Futures Proxy (${data.futuresSymbol})` : data.volumeSource === 'index' ? 'Index' : 'Unavailable'} · ${data.candles.length} closed ${timeframe} bars · Updated ${data.fetchedAtIst}`
+              : `Loading NSE:NIFTY50-INDEX completed ${timeframe} candles…`}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {/* 5m / 15m Timeframe Switcher */}
+          <div className="inline-flex p-1 rounded-xl bg-slate-200/70 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+            {(['5m', '15m'] as const).map((tfOption) => (
+              <button
+                key={tfOption}
+                type="button"
+                onClick={() => setTimeframe(tfOption)}
+                className={`min-h-[36px] px-3 text-xs font-mono font-bold rounded-lg transition-colors whitespace-nowrap ${
+                  timeframe === tfOption
+                    ? 'bg-blue-600 text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {tfOption}
+              </button>
+            ))}
+          </div>
+
           {/* Execution Mode Switcher */}
           <div className="inline-flex p-1 rounded-xl bg-slate-200/70 dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
             <button
@@ -1310,6 +1538,342 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
               : 'Connect Fyers for chain'}
           </div>
         </div>
+      </section>
+
+      {/* 5m vs 15m Dual-ST Cross-Check & Quick Manual Strike Desk (No Start Algo Required) */}
+      <section className="grid grid-cols-1 xl:grid-cols-12 gap-4">
+        {/* 5m vs 15m Cross-Check Card */}
+        <div className="xl:col-span-5 p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                5m vs 15m Dual-ST Cross-Check
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Compare ST(12,1) &amp; ST(14,2) trend and buy signals across both timeframes
+              </p>
+            </div>
+            <span className={`font-mono text-[10px] font-bold px-2.5 py-1 rounded-md whitespace-nowrap ${
+              mtfAlignment === 'CE'
+                ? 'bg-emerald-600 text-white'
+                : mtfAlignment === 'PE'
+                  ? 'bg-red-600 text-white'
+                  : 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+            }`}>
+              {crossLoading && !crossData
+                ? 'CHECKING…'
+                : mtfAlignment === 'CE'
+                  ? 'ALIGNED BULLISH (CE)'
+                  : mtfAlignment === 'PE'
+                    ? 'ALIGNED BEARISH (PE)'
+                    : 'MISMATCH — WAIT'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            {[tf5Summary, tf15Summary].map((row) => {
+              const isActiveTf = row.tf === timeframe;
+              return (
+                <button
+                  key={row.tf}
+                  type="button"
+                  onClick={() => setTimeframe(row.tf)}
+                  className={`text-left p-3 rounded-xl border transition-colors space-y-1.5 ${
+                    isActiveTf
+                      ? 'bg-blue-50/60 dark:bg-blue-950/25 border-blue-300 dark:border-blue-800'
+                      : 'bg-slate-50 dark:bg-slate-950/50 border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-bold text-slate-900 dark:text-white">
+                      {row.tf} Chart {isActiveTf ? '· Active' : ''}
+                    </span>
+                    <span className={`font-mono text-[10px] font-bold px-1.5 py-0.5 rounded ${
+                      row.stBuyTone === 'ce'
+                        ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                        : row.stBuyTone === 'pe'
+                          ? 'bg-red-100 text-red-800 dark:bg-red-950/60 dark:text-red-300'
+                          : 'bg-slate-200/70 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                    }`}>
+                      {row.stBuyBadge}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                    <span>Close: {row.close !== null ? row.close.toFixed(1) : '—'}</span>
+                    <span className="text-[10px] text-slate-400">{row.barHm} IST</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-1 text-[10px] font-mono">
+                    <span className={row.st12 === 1 ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : row.st12 === -1 ? 'text-red-700 dark:text-red-400 font-semibold' : 'text-slate-400'}>
+                      ST(12,1): {row.st12 === 1 ? '↑ BULL' : row.st12 === -1 ? '↓ BEAR' : '—'}
+                    </span>
+                    <span className={row.st14 === 1 ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : row.st14 === -1 ? 'text-red-700 dark:text-red-400 font-semibold' : 'text-slate-400'}>
+                      ST(14,2): {row.st14 === 1 ? '↑ BULL' : row.st14 === -1 ? '↓ BEAR' : '—'}
+                    </span>
+                  </div>
+                  <div
+                    className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate"
+                    title="Candle time and NIFTY spot close when both ST(12,1) and ST(14,2) first aligned together in the same direction."
+                  >
+                    {row.armedSide && row.armedPrice
+                      ? `Armed ${row.armedSide} @ ${row.armedPrice.toFixed(1)}`
+                      : row.lastFlip
+                        ? `Both ST turned ${row.lastFlip.side === 'CE' ? 'BULL' : 'BEAR'} @ ${row.lastFlip.timeHm} (${row.lastFlip.price.toFixed(1)})`
+                        : 'No recent Dual-ST flip'}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+          <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-snug">
+            <strong>Flip time / price:</strong> the candle time &amp; spot close when <em>both</em> ST(12,1) and ST(14,2) turned green (CE) or red (PE) together — older flips show trend age, not a fresh entry.
+          </p>
+        </div>
+
+        {/* Quick Manual Strike Execution Desk (1-Click Copy + 1-Click Buy CE/PE) */}
+        <div className="xl:col-span-7 p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-slate-900 dark:text-white">
+                Quick Manual Strike Desk (No Start Algo Needed)
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                Copy exact Fyers ticker or place a 1-click {config.mode === 'live' ? 'LIVE Fyers LIMIT' : 'PAPER'} buy order directly · {config.strikeMode} · {config.lots}L ({Math.max(1, config.lots) * (data?.lotSize || 65)} qty)
+              </p>
+            </div>
+            <span className={`font-mono text-[10px] font-bold px-2 py-0.5 rounded-md ${
+              config.mode === 'live'
+                ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
+                : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
+            }`}>
+              {config.mode === 'live' ? 'LIVE LIMIT ORDER' : 'PAPER ORDER'}
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            {(['CE', 'PE'] as const).map((side) => {
+              const isCe = side === 'CE';
+              const leg = isCe ? data?.recommendedCe : data?.recommendedPe;
+              const strike = isCe
+                ? (data?.recommendedCeStrike ?? data?.atmStrike ?? null)
+                : (data?.recommendedPeStrike ?? data?.atmStrike ?? null);
+              const ticker = leg?.symbol || (strike ? `NIFTY ${strike} ${side}` : `NIFTY ${side}`);
+              const shortStrike = strike ? `${strike} ${side}` : side;
+              const displayLtp =
+                optionChartSide === side && liveOptTick && liveOptTick > 0
+                  ? liveOptTick
+                  : leg?.ltp ?? 0;
+              const sideQty = Math.max(1, config.lots) * (data?.lotSize || 65);
+              const stMatchesSide = primaryTfSummary.alignment === (isCe ? 'BULLISH' : 'BEARISH');
+              const stSignalOnSide =
+                evaluation.signal === (isCe ? 'BUY_CE' : 'BUY_PE')
+                  ? `ST BUY ${side}`
+                  : evaluation.armedSetup?.side === side
+                    ? `ST ARMED ${side}`
+                    : stMatchesSide
+                      ? `ST ${timeframe} ${isCe ? 'BULLISH' : 'BEARISH'}`
+                      : `NO ST ${side} SIGNAL`;
+              const sideBreadthOk = isCe ? ceBreadthOk : peBreadthOk;
+              const disabledBuy =
+                !data ||
+                busyOrder ||
+                Boolean(activePosition) ||
+                (config.mode === 'live' && (!fyersStatus?.configured || !liveConfirmed || !leg?.symbol));
+
+              return (
+                <div
+                  key={side}
+                  className={`p-3 rounded-xl border space-y-2.5 ${
+                    isCe
+                      ? 'bg-emerald-50/45 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900/60'
+                      : 'bg-red-50/45 dark:bg-red-950/20 border-red-200 dark:border-red-900/60'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <span className={`font-mono text-[11px] font-bold px-1.5 py-0.5 rounded ${
+                        isCe
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-red-600 text-white'
+                      }`}>
+                        {side}
+                      </span>
+                      <span className="font-mono text-xs font-bold text-slate-900 dark:text-white truncate">
+                        {shortStrike}
+                      </span>
+                    </div>
+                    <span className={`font-mono text-[10px] font-bold px-1.5 py-0.5 rounded whitespace-nowrap ${
+                      evaluation.signal === (isCe ? 'BUY_CE' : 'BUY_PE')
+                        ? isCe
+                          ? 'bg-emerald-600 text-white'
+                          : 'bg-red-600 text-white'
+                        : stMatchesSide
+                          ? isCe
+                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-200'
+                            : 'bg-red-100 text-red-800 dark:bg-red-900/60 dark:text-red-200'
+                          : 'bg-slate-200/80 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                    }`}>
+                      {stSignalOnSide}
+                    </span>
+                  </div>
+
+                  {/* Fyers Ticker + One-Click Copy */}
+                  <div className="flex items-center gap-1.5">
+                    <div className="flex-1 min-w-0 px-2 py-1.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-[11px] font-semibold text-slate-800 dark:text-slate-100 truncate" title={ticker}>
+                      {ticker}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => void copyStrikeText(`${side}_TICKER`, ticker)}
+                      className="min-h-[30px] inline-flex items-center gap-1 px-2 text-[11px] font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 shrink-0"
+                      title={`Copy ${ticker}`}
+                    >
+                      {copiedKey === `${side}_TICKER` ? (
+                        <>
+                          <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                          <span className="text-emerald-700 dark:text-emerald-400">Copied</span>
+                        </>
+                      ) : (
+                        <>
+                          <Copy className="w-3.5 h-3.5" />
+                          Copy
+                        </>
+                      )}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
+                    <span>
+                      LTP: <strong className="text-slate-900 dark:text-white">{displayLtp > 0 ? `₹${displayLtp.toFixed(2)}` : '—'}</strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => void copyStrikeText(`${side}_STRIKE`, shortStrike)}
+                      className="text-[10px] underline decoration-dotted hover:text-slate-900 dark:hover:text-white"
+                      title={`Copy ${shortStrike}`}
+                    >
+                      {copiedKey === `${side}_STRIKE` ? 'Strike copied!' : `Copy "${shortStrike}"`}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-slate-500 dark:text-slate-400">
+                    <span>
+                      Qty {sideQty} · SL −{config.slPoints} / Tgt +{config.targetPoints}
+                    </span>
+                    <span className={sideBreadthOk ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-red-600 dark:text-red-400 font-semibold'}>
+                      {!breadthFilterOn ? 'A/D off' : sideBreadthOk ? 'A/D ✓' : 'A/D ✗'}
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={disabledBuy}
+                    onClick={() =>
+                      void executeEntry(
+                        side,
+                        evaluation.candleTime || `${data?.sessionDate ?? ''} ${nowIstHm()}`,
+                        `Manual 1-click BUY ${side} (${ticker}) · ${timeframe} ST: ${primaryTfSummary.stBuyBadge} · 5m/15m: ${mtfAlignment === 'CE' ? 'ALIGNED CE' : mtfAlignment === 'PE' ? 'ALIGNED PE' : 'MISMATCH'}`,
+                        evaluation.armedSetup?.side === side ? evaluation.armedSetup.triggerPrice : effectiveSpotLtp || undefined
+                      )
+                    }
+                    className={`w-full min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3 text-xs font-bold rounded-xl text-white transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                      isCe
+                        ? 'bg-emerald-700 hover:bg-emerald-600'
+                        : 'bg-red-700 hover:bg-red-600'
+                    }`}
+                  >
+                    {isCe ? <ArrowUpRight className="w-4 h-4" /> : <ArrowDownRight className="w-4 h-4" />}
+                    {activePosition
+                      ? 'Position Active'
+                      : busyOrder
+                        ? 'Sending…'
+                        : `BUY ${shortStrike}${displayLtp > 0 ? ` @ ₹${displayLtp.toFixed(1)}` : ''}`}
+                  </button>
+                  {config.mode === 'live' && (!fyersStatus?.configured || !liveConfirmed || !leg?.symbol) && (
+                    <div className="text-[10px] text-amber-700 dark:text-amber-300">
+                      {!fyersStatus?.configured
+                        ? 'Connect Fyers to place live orders.'
+                        : !liveConfirmed
+                          ? 'Tick Live confirmation above to unlock 1-click live buy.'
+                          : 'Waiting for live option chain ticker.'}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </div>
+      </section>
+
+      {/* Side-by-Side 5m & 15m NIFTY 50 Spot Charts */}
+      <section aria-label="5m and 15m Dual-SuperTrend Spot Charts" className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+        {([
+          { tf: '5m' as const, chart: chart5m, summary: tf5Summary },
+          { tf: '15m' as const, chart: chart15m, summary: tf15Summary },
+        ]).map(({ tf, chart, summary }) => {
+          const isActiveTf = timeframe === tf;
+          return (
+            <div
+              key={tf}
+              className={`p-4 rounded-2xl bg-white dark:bg-slate-900 border space-y-2 ${
+                isActiveTf
+                  ? 'border-blue-400 dark:border-blue-700'
+                  : 'border-slate-200 dark:border-slate-800'
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-slate-100 dark:border-slate-800">
+                <div className="flex items-center gap-2 text-xs font-mono">
+                  <span className={`font-bold px-1.5 py-0.5 rounded text-[10px] ${
+                    summary.stBuyTone === 'ce'
+                      ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300'
+                      : summary.stBuyTone === 'pe'
+                        ? 'bg-red-100 text-red-800 dark:bg-red-950/60 dark:text-red-300'
+                        : 'bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
+                  }`}>
+                    {summary.stBuyBadge}
+                  </span>
+                  {summary.lastFlip && (
+                    <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                      Flipped {summary.lastFlip.side === 'CE' ? 'BULL' : 'BEAR'} @ {summary.lastFlip.timeHm} ({summary.lastFlip.price.toFixed(1)})
+                    </span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setTimeframe(tf)}
+                  className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold transition-colors ${
+                    isActiveTf
+                      ? 'bg-blue-600 text-white'
+                      : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  {isActiveTf ? `${tf} Active for Signals` : `Use ${tf} for Signals`}
+                </button>
+              </div>
+              <NiftyCandleChart
+                title={`NIFTY 50 Spot (${tf} Candles)`}
+                subtitle={`VWAP + Dual-ST + RSI(4)/WMA(21)${lastTickIst ? ` · Tick ${lastTickIst}` : ''}`}
+                badgeText={chart.source === 'fyers' ? 'Fyers Live' : 'Yahoo ^NSEI'}
+                badgeTone={chart.source === 'fyers' ? 'live' : 'estimated'}
+                isLive={Boolean(data?.marketOpen)}
+                livePrice={effectiveSpotLtp || null}
+                candles={chart.candles}
+                indicators={chart.indicators}
+                armedSetup={
+                  chart.armedSetup
+                    ? {
+                        side: chart.armedSetup.side,
+                        triggerPrice: chart.armedSetup.triggerPrice,
+                        candleTime: chart.armedSetup.candleTime,
+                      }
+                    : null
+                }
+                showOverlays
+                showRsiPane
+                height={265}
+              />
+            </div>
+          );
+        })}
       </section>
 
       {/* Live NIFTY 50 Advance / Decline Breadth + CE/PE Entry Checklist */}
@@ -1697,111 +2261,85 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
           </div>
         </section>
 
-        {/* Spot 5m Candlestick Chart */}
-        <section className="xl:col-span-2 p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+        {/* Live Option Candlestick Chart (ATM+1 CE / PE) */}
+        <section className="xl:col-span-2 p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className="font-bold text-slate-900 dark:text-white">
+                Live Option Chart ({config.strikeMode})
+              </span>
+              <span className="font-mono text-slate-500 dark:text-slate-400">
+                {activeOptionSymbol ??
+                  `NIFTY ${optionChartSide === 'CE' ? (data?.recommendedCeStrike ?? '—') : (data?.recommendedPeStrike ?? '—')} ${optionChartSide}`}
+              </span>
+              <span className="text-[11px] font-mono text-slate-400">
+                VWAP + Dual-ST + RSI(4)/WMA(21)
+              </span>
+              {optChartLoading && (
+                <span className="text-[11px] font-mono text-slate-400">Loading…</span>
+              )}
+            </div>
+
+            <div className="inline-flex p-0.5 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono">
+              <button
+                type="button"
+                onClick={() => setOptionChartSide('CE')}
+                className={`min-h-[30px] px-3 rounded-md font-bold transition-colors ${
+                  optionChartSide === 'CE'
+                    ? 'bg-emerald-600 text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                CE {data?.recommendedCeStrike ?? ''}
+                {optionChartSide === 'CE' && liveOptTick
+                  ? ` · ₹${liveOptTick.toFixed(1)}`
+                  : data?.recommendedCe
+                  ? ` · ₹${data.recommendedCe.ltp.toFixed(1)}`
+                  : ''}
+              </button>
+              <button
+                type="button"
+                onClick={() => setOptionChartSide('PE')}
+                className={`min-h-[30px] px-3 rounded-md font-bold transition-colors ${
+                  optionChartSide === 'PE'
+                    ? 'bg-red-600 text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                PE {data?.recommendedPeStrike ?? ''}
+                {optionChartSide === 'PE' && liveOptTick
+                  ? ` · ₹${liveOptTick.toFixed(1)}`
+                  : data?.recommendedPe
+                  ? ` · ₹${data.recommendedPe.ltp.toFixed(1)}`
+                  : ''}
+              </button>
+            </div>
+          </div>
+
           <NiftyCandleChart
-            title="NIFTY 50 Spot (5m Candles)"
-            subtitle={`VWAP + Dual-ST + RSI(4)/WMA(21)${lastTickIst ? ` · Tick ${lastTickIst}` : ''}`}
-            badgeText={data?.source === 'fyers' ? 'Fyers Live' : 'Yahoo ^NSEI'}
-            badgeTone={data?.source === 'fyers' ? 'live' : 'estimated'}
-            isLive={Boolean(data?.marketOpen)}
-            livePrice={effectiveSpotLtp || null}
-            candles={spotDisplayCandles}
-            indicators={spotDisplayIndicators}
-            armedSetup={
-              evaluation.armedSetup
-                ? {
-                    side: evaluation.armedSetup.side,
-                    triggerPrice: evaluation.armedSetup.triggerPrice,
-                    candleTime: evaluation.armedSetup.candleTime,
-                  }
-                : null
+            title={
+              activeOptionSymbol
+                ? `${activeOptionSymbol} (${timeframe} Candles)`
+                : `NIFTY ${optionChartSide === 'CE' ? (data?.recommendedCeStrike ?? '') : (data?.recommendedPeStrike ?? '')} ${optionChartSide} (${timeframe} Candles)`
             }
+            subtitle={lastTickIst ? `Tick ${lastTickIst}` : undefined}
+            badgeText={
+              optChartSource === 'fyers'
+                ? 'Fyers Live Option Candles'
+                : 'Est. Option Candles · Connect Fyers for Live'
+            }
+            badgeTone={optChartSource === 'fyers' ? 'live' : 'estimated'}
+            isLive={Boolean(data?.marketOpen) && optChartSource === 'fyers'}
+            livePrice={effectiveOptLtp || null}
+            slTargetOverlay={optionSlTargetOverlay}
+            candles={optDisplayCandles}
+            indicators={optDisplayIndicators}
             showOverlays
             showRsiPane
-            height={285}
+            height={295}
           />
         </section>
       </div>
-
-      {/* Live Option Candlestick Chart (ATM+1 CE / PE) */}
-      <section className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
-          <div className="flex flex-wrap items-center gap-2 text-xs">
-            <span className="font-bold text-slate-900 dark:text-white">
-              Live Option Chart ({config.strikeMode})
-            </span>
-            <span className="font-mono text-slate-500 dark:text-slate-400">
-              {activeOptionSymbol ??
-                `NIFTY ${optionChartSide === 'CE' ? (data?.recommendedCeStrike ?? '—') : (data?.recommendedPeStrike ?? '—')} ${optionChartSide}`}
-            </span>
-            <span className="text-[11px] font-mono text-slate-400">
-              VWAP + Dual-ST + RSI(4)/WMA(21)
-            </span>
-            {optChartLoading && (
-              <span className="text-[11px] font-mono text-slate-400">Loading…</span>
-            )}
-          </div>
-
-          <div className="inline-flex p-0.5 rounded-lg bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-xs font-mono">
-            <button
-              type="button"
-              onClick={() => setOptionChartSide('CE')}
-              className={`min-h-[30px] px-3 rounded-md font-bold transition-colors ${
-                optionChartSide === 'CE'
-                  ? 'bg-emerald-600 text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              CE {data?.recommendedCeStrike ?? ''}
-              {optionChartSide === 'CE' && liveOptTick
-                ? ` · ₹${liveOptTick.toFixed(1)}`
-                : data?.recommendedCe
-                ? ` · ₹${data.recommendedCe.ltp.toFixed(1)}`
-                : ''}
-            </button>
-            <button
-              type="button"
-              onClick={() => setOptionChartSide('PE')}
-              className={`min-h-[30px] px-3 rounded-md font-bold transition-colors ${
-                optionChartSide === 'PE'
-                  ? 'bg-red-600 text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-              }`}
-            >
-              PE {data?.recommendedPeStrike ?? ''}
-              {optionChartSide === 'PE' && liveOptTick
-                ? ` · ₹${liveOptTick.toFixed(1)}`
-                : data?.recommendedPe
-                ? ` · ₹${data.recommendedPe.ltp.toFixed(1)}`
-                : ''}
-            </button>
-          </div>
-        </div>
-
-        <NiftyCandleChart
-          title={
-            activeOptionSymbol
-              ? `${activeOptionSymbol} (5m Candles)`
-              : `NIFTY ${optionChartSide === 'CE' ? (data?.recommendedCeStrike ?? '') : (data?.recommendedPeStrike ?? '')} ${optionChartSide} (5m Candles)`
-          }
-          subtitle={lastTickIst ? `Tick ${lastTickIst}` : undefined}
-          badgeText={
-            optChartSource === 'fyers'
-              ? 'Fyers Live Option Candles'
-              : 'Est. Option Candles · Connect Fyers for Live'
-          }
-          badgeTone={optChartSource === 'fyers' ? 'live' : 'estimated'}
-          isLive={Boolean(data?.marketOpen) && optChartSource === 'fyers'}
-          livePrice={effectiveOptLtp || null}
-          slTargetOverlay={optionSlTargetOverlay}
-          candles={optDisplayCandles}
-          indicators={optDisplayIndicators}
-          showOverlays
-          showRsiPane
-          height={265}
-        />
-      </section>
 
       {/* Trade Trigger Alert Feed */}
       <section className="p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
@@ -1842,7 +2380,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
 
         {sessionAlerts.filter((a) => alertFilter === 'ALL' || a.status === alertFilter).length === 0 ? (
           <p className="text-xs text-slate-400 py-5 text-center border border-dashed border-slate-200 dark:border-slate-800 rounded-xl">
-            No {alertFilter === 'ALL' ? 'armed or triggered CE/PE' : alertFilter.toLowerCase()} alerts in the latest session yet. Alerts appear here automatically as 5m candles close.
+            No {alertFilter === 'ALL' ? 'armed or triggered CE/PE' : alertFilter.toLowerCase()} alerts in the latest session yet. Alerts appear here automatically as {timeframe} candles close.
           </p>
         ) : (
           <div className="space-y-2.5 max-h-[520px] overflow-y-auto pr-1">
@@ -1891,6 +2429,38 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
                       <span className="font-semibold text-slate-900 dark:text-white">
                         {item.optionSymbol}
                       </span>
+                      <button
+                        type="button"
+                        onClick={() => void copyStrikeText(`ALERT_TICKER_${item.id}`, item.optionSymbol)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 text-[10px] font-semibold rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+                        title={`Copy ${item.optionSymbol}`}
+                      >
+                        {copiedKey === `ALERT_TICKER_${item.id}` ? (
+                          <>
+                            <Check className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                            <span className="text-emerald-700 dark:text-emerald-400">Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="w-3 h-3" />
+                            Copy
+                          </>
+                        )}
+                      </button>
+                      {item.strike > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => void copyStrikeText(`ALERT_STRIKE_${item.id}`, `${item.strike} ${item.side}`)}
+                          className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-medium rounded border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white transition-colors"
+                          title={`Copy ${item.strike} ${item.side}`}
+                        >
+                          {copiedKey === `ALERT_STRIKE_${item.id}` ? (
+                            <span className="text-emerald-700 dark:text-emerald-400 font-semibold">Strike copied</span>
+                          ) : (
+                            `${item.strike} ${item.side}`
+                          )}
+                        </button>
+                      )}
                       <span className="text-slate-500 dark:text-slate-400">
                         {item.candleTime} IST
                         {item.isLiveBreakout ? ' · Live Tick' : ''}
@@ -2188,11 +2758,11 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
       {/* Last 1-Year Month-Wise Backtest (ATM+1) */}
       <NiftyBacktestPanel config={config} />
 
-      {/* Timestamped 5m Candle Evaluation Console Log */}
+      {/* Timestamped Candle Evaluation Console Log */}
       <section className="p-4 rounded-2xl bg-slate-950 text-slate-200 border border-slate-800 space-y-2">
         <div className="flex items-center justify-between gap-2">
           <h2 className="text-xs font-mono font-bold text-slate-300 uppercase tracking-wide">
-            5m Candle Evaluation Console ({logs.length})
+            {timeframe} Candle Evaluation Console ({logs.length})
           </h2>
           {logs.length > 0 && (
             <button
@@ -2206,7 +2776,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
         </div>
         <div className="max-h-56 overflow-y-auto divide-y divide-slate-800/80 font-mono text-[11px]">
           {logs.length === 0 ? (
-            <div className="py-4 text-slate-500">Waiting for first completed 5-minute candle evaluation…</div>
+            <div className="py-4 text-slate-500">Waiting for first completed {timeframe} candle evaluation…</div>
           ) : (
             logs.map((entry) => (
               <div key={entry.id} className="py-1.5 flex flex-wrap gap-x-2">

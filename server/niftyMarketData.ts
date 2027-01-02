@@ -13,6 +13,7 @@ import type {
   NiftyOptionChainLeg,
   NiftyOptionStrikeRow,
   NiftyStrikeMode,
+  NiftyTimeframe,
 } from '../src/lib/niftyScreenerEngine.js';
 import { getFyersOptionMaster } from './fyersMaster.js';
 import { isAllowedRequestOrigin } from './oauthHelpers.js';
@@ -61,21 +62,60 @@ function roundTick(n: number): number {
   return Number((Math.round(n * 20) / 20).toFixed(2));
 }
 
-/** Return the exact epoch second immediately before the current forming 5-minute candle */
-function getLastCompleted5mBoundarySec(): number {
+interface TimeframeSpec {
+  tf: NiftyTimeframe;
+  resolution: '5' | '15';
+  barSec: number;
+  lastStartHm: string;
+  spotRangeDays: number;
+  optRangeDays: number;
+  yahooRange: '15d' | '60d';
+}
+
+function resolveNiftyTimeframe(raw: unknown): TimeframeSpec {
+  const s = String(raw ?? '5m').trim().toLowerCase();
+  if (s === '15m' || s === '15') {
+    return {
+      tf: '15m',
+      resolution: '15',
+      barSec: 900,
+      lastStartHm: '15:15',
+      spotRangeDays: 30,
+      optRangeDays: 14,
+      yahooRange: '60d',
+    };
+  }
+  return {
+    tf: '5m',
+    resolution: '5',
+    barSec: 300,
+    lastStartHm: '15:25',
+    spotRangeDays: 14,
+    optRangeDays: 7,
+    yahooRange: '15d',
+  };
+}
+
+/** Return the exact epoch second immediately before the current forming candle */
+function getLastCompletedBoundarySec(barSec: number): number {
   const nowSec = Math.floor(Date.now() / 1000);
-  const currentBucketStart = Math.floor(nowSec / 300) * 300;
+  const currentBucketStart = Math.floor(nowSec / barSec) * barSec;
   return currentBucketStart - 1;
 }
 
-/** Keep only valid completed 5-minute NSE trading session candles (09:15–15:25 IST) */
-function filterCompletedNse5m(raw: NiftyCandle[], completedCutoffSec: number): NiftyCandle[] {
+/** Keep only valid completed NSE trading session candles for the requested timeframe */
+function filterCompletedNseBars(
+  raw: NiftyCandle[],
+  completedCutoffSec: number,
+  barSec: number,
+  lastStartHm: string
+): NiftyCandle[] {
   const byTs = new Map<number, NiftyCandle>();
   for (const c of raw) {
     if (!Number.isFinite(c.timestamp) || !Number.isFinite(c.close) || c.close <= 0) continue;
-    // Exclude any candle whose 5-minute bar has not closed yet
-    if (c.timestamp + 300 > completedCutoffSec + 1) continue;
-    if (c.timeHm < '09:15' || c.timeHm > '15:25') continue;
+    // Exclude any candle whose bar has not closed yet
+    if (c.timestamp + barSec > completedCutoffSec + 1) continue;
+    if (c.timeHm < '09:15' || c.timeHm > lastStartHm) continue;
     byTs.set(c.timestamp, c);
   }
   return Array.from(byTs.values()).sort((a, b) => a.timestamp - b.timestamp);
@@ -100,9 +140,12 @@ function parseFyersHistoryCandles(rows: number[][]): NiftyCandle[] {
     });
 }
 
-/** Fallback: Yahoo Finance ^NSEI 5m candles when Fyers is not yet connected */
-async function fetchYahooNiftyFallback(completedCutoffSec: number): Promise<NiftyCandle[]> {
-  const url = 'https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI?interval=5m&range=15d';
+/** Fallback: Yahoo Finance ^NSEI intraday candles when Fyers is not yet connected */
+async function fetchYahooNiftyFallback(
+  completedCutoffSec: number,
+  tfSpec: TimeframeSpec
+): Promise<NiftyCandle[]> {
+  const url = `https://query1.finance.yahoo.com/v8/finance/chart/%5ENSEI?interval=${tfSpec.tf}&range=${tfSpec.yahooRange}`;
   const resp = await fetch(url, {
     headers: { 'User-Agent': 'Mozilla/5.0' },
     signal: AbortSignal.timeout(8000),
@@ -147,7 +190,7 @@ async function fetchYahooNiftyFallback(completedCutoffSec: number): Promise<Nift
       volume: Number(q.volume?.[i]) > 0 ? Number(q.volume?.[i]) : 0,
     });
   }
-  return filterCompletedNse5m(raw, completedCutoffSec);
+  return filterCompletedNseBars(raw, completedCutoffSec, tfSpec.barSec, tfSpec.lastStartHm);
 }
 
 /** Resolve front-month active NIFTY Futures symbol (e.g. NSE:NIFTY27JANFUT) from Fyers option master */
@@ -189,11 +232,13 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
   const { getFyersCredentials, getActiveFyersToken, fyersFetch } = deps;
 
   /**
-   * GET /api/nifty/data?useFuturesProxy=0|1&expiryTs=...
-   * Returns >=200 completed 5m candles, live spot LTP, expiryData, and live ATM option chain.
+   * GET /api/nifty/data?timeframe=5m|15m&useFuturesProxy=0|1&expiryTs=...&skipChain=0|1
+   * Returns completed 5m or 15m candles, live spot LTP, expiryData, and live ATM option chain.
    */
   app.get('/api/nifty/data', async (req: Request, res: Response) => {
+    const tfSpec = resolveNiftyTimeframe(req.query.timeframe);
     const useFuturesProxy = String(req.query.useFuturesProxy ?? '0') === '1';
+    const skipChain = String(req.query.skipChain ?? '0') === '1';
     const requestedExpiryTs = String(req.query.expiryTs ?? '').trim();
     const rawStrikeMode = String(req.query.strikeMode ?? 'ATM+1').trim().toUpperCase();
     const strikeMode: NiftyStrikeMode =
@@ -203,9 +248,9 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
     const ist = getIstNowParts();
     const warnings: string[] = [];
 
-    const completedCutoffSec = getLastCompleted5mBoundarySec();
-    // 14 calendar days back ensures >= 200 completed 5-minute candles even across holiday weekends
-    const rangeFromSec = completedCutoffSec - 14 * 24 * 60 * 60;
+    const completedCutoffSec = getLastCompletedBoundarySec(tfSpec.barSec);
+    // Lookback window ensures >= 200 completed candles even across holiday weekends
+    const rangeFromSec = completedCutoffSec - tfSpec.spotRangeDays * 24 * 60 * 60;
 
     let candles: NiftyCandle[] = [];
     let spotLtp = 0;
@@ -227,11 +272,11 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
         Accept: 'application/json',
       };
 
-      // 1) Fetch completed 5-minute history for NSE:NIFTY50-INDEX
+      // 1) Fetch completed intraday history for NSE:NIFTY50-INDEX
       try {
         const histUrl = new URL(`${FYERS_API_HOST}/data/history`);
         histUrl.searchParams.set('symbol', NIFTY_SPOT_SYMBOL);
-        histUrl.searchParams.set('resolution', '5');
+        histUrl.searchParams.set('resolution', tfSpec.resolution);
         histUrl.searchParams.set('date_format', '0');
         histUrl.searchParams.set('range_from', String(rangeFromSec));
         histUrl.searchParams.set('range_to', String(completedCutoffSec));
@@ -245,7 +290,12 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
         if (hResp.ok) {
           const hJson = (await hResp.json()) as { s?: string; candles?: number[][] };
           if (hJson.s === 'ok' && Array.isArray(hJson.candles)) {
-            candles = filterCompletedNse5m(parseFyersHistoryCandles(hJson.candles), completedCutoffSec);
+            candles = filterCompletedNseBars(
+              parseFyersHistoryCandles(hJson.candles),
+              completedCutoffSec,
+              tfSpec.barSec,
+              tfSpec.lastStartHm
+            );
             if (candles.length > 0) {
               source = 'fyers';
               const hasVol = candles.some((c) => c.volume > 0);
@@ -263,7 +313,7 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
           try {
             const futUrl = new URL(`${FYERS_API_HOST}/data/history`);
             futUrl.searchParams.set('symbol', candSym);
-            futUrl.searchParams.set('resolution', '5');
+            futUrl.searchParams.set('resolution', tfSpec.resolution);
             futUrl.searchParams.set('date_format', '0');
             futUrl.searchParams.set('range_from', String(rangeFromSec));
             futUrl.searchParams.set('range_to', String(completedCutoffSec));
@@ -276,7 +326,12 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
             if (!fResp.ok) continue;
             const fJson = (await fResp.json()) as { s?: string; candles?: number[][] };
             if (fJson.s !== 'ok' || !Array.isArray(fJson.candles) || fJson.candles.length === 0) continue;
-            const futBars = filterCompletedNse5m(parseFyersHistoryCandles(fJson.candles), completedCutoffSec);
+            const futBars = filterCompletedNseBars(
+              parseFyersHistoryCandles(fJson.candles),
+              completedCutoffSec,
+              tfSpec.barSec,
+              tfSpec.lastStartHm
+            );
             if (!futBars.some((b) => b.volume > 0)) continue;
             const futVolByTs = new Map(futBars.map((b) => [b.timestamp, b.volume]));
             candles = candles.map((c) => ({
@@ -318,7 +373,8 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
         // Fallback to last completed candle close
       }
 
-      // 4) Live Option Chain with Greeks & expiryData
+      // 4) Live Option Chain with Greeks & expiryData (skipped on lightweight cross-check calls)
+      if (!skipChain) {
       try {
         const ocUrl = new URL(`${FYERS_API_HOST}/data/options-chain-v3`);
         ocUrl.searchParams.set('symbol', NIFTY_SPOT_SYMBOL);
@@ -399,23 +455,24 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
       } catch {
         warnings.push('Live NIFTY option chain temporarily unavailable.');
       }
+      }
     }
 
-    // Fallback to Yahoo Finance ^NSEI 5m candles if Fyers disconnected or history failed
+    // Fallback to Yahoo Finance ^NSEI candles if Fyers disconnected or history failed
     if (candles.length === 0) {
       try {
-        candles = await fetchYahooNiftyFallback(completedCutoffSec);
+        candles = await fetchYahooNiftyFallback(completedCutoffSec, tfSpec);
         source = 'yahoo_fallback';
         volumeSource = candles.some((c) => c.volume > 0) ? 'index' : 'unavailable';
         if (!creds.clientId || !tokenInfo.accessToken) {
           warnings.push(
-            'Fyers not connected — showing Yahoo Finance ^NSEI 5m candles for indicators & paper testing. Connect Fyers for live option chain & order execution.'
+            `Fyers not connected — showing Yahoo Finance ^NSEI ${tfSpec.tf} candles for indicators & paper testing. Connect Fyers for live option chain & order execution.`
           );
         }
       } catch {
         res.status(502).json({
           ok: false,
-          error: 'Unable to fetch NIFTY 50 5-minute candles from Fyers or Yahoo Finance.',
+          error: `Unable to fetch NIFTY 50 ${tfSpec.tf} candles from Fyers or Yahoo Finance.`,
         });
         return;
       }
@@ -473,6 +530,7 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
     const lastCandle = candles.at(-1) ?? null;
     const payload: NiftyMarketPayload = {
       ok: true,
+      timeframe: tfSpec.tf,
       source,
       volumeSource,
       futuresSymbol,
@@ -717,10 +775,11 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
   });
 
   /**
-   * GET /api/nifty/option-history?symbol=NSE:NIFTY...
-   * Returns completed 5-minute OHLCV candles for a live Fyers NIFTY option contract.
+   * GET /api/nifty/option-history?symbol=NSE:NIFTY...&timeframe=5m|15m
+   * Returns completed 5m or 15m OHLCV candles for a live Fyers NIFTY option contract.
    */
   app.get('/api/nifty/option-history', async (req: Request, res: Response) => {
+    const tfSpec = resolveNiftyTimeframe(req.query.timeframe);
     const symbol = String(req.query.symbol ?? '').trim().toUpperCase();
     if (!NIFTY_ORDER_SYMBOL_RE.test(symbol)) {
       res.status(400).json({ ok: false, candles: [], error: 'Invalid NIFTY option symbol.' });
@@ -738,12 +797,12 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
       return;
     }
 
-    const completedCutoffSec = getLastCompleted5mBoundarySec();
-    const rangeFromSec = completedCutoffSec - 7 * 24 * 60 * 60;
+    const completedCutoffSec = getLastCompletedBoundarySec(tfSpec.barSec);
+    const rangeFromSec = completedCutoffSec - tfSpec.optRangeDays * 24 * 60 * 60;
     try {
       const histUrl = new URL(`${FYERS_API_HOST}/data/history`);
       histUrl.searchParams.set('symbol', symbol);
-      histUrl.searchParams.set('resolution', '5');
+      histUrl.searchParams.set('resolution', tfSpec.resolution);
       histUrl.searchParams.set('date_format', '0');
       histUrl.searchParams.set('range_from', String(rangeFromSec));
       histUrl.searchParams.set('range_to', String(completedCutoffSec));
@@ -764,9 +823,14 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
       const hJson = (await hResp.json()) as { s?: string; candles?: number[][] };
       const parsed =
         hJson.s === 'ok' && Array.isArray(hJson.candles)
-          ? filterCompletedNse5m(parseFyersHistoryCandles(hJson.candles), completedCutoffSec).slice(-120)
+          ? filterCompletedNseBars(
+              parseFyersHistoryCandles(hJson.candles),
+              completedCutoffSec,
+              tfSpec.barSec,
+              tfSpec.lastStartHm
+            ).slice(-120)
           : [];
-      res.json({ ok: true, source: 'fyers', symbol, candles: parsed });
+      res.json({ ok: true, timeframe: tfSpec.tf, source: 'fyers', symbol, candles: parsed });
     } catch {
       res.status(502).json({ ok: false, candles: [], error: 'Option history timed out.' });
     }
@@ -865,7 +929,7 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
       let dataNote = 'Using 12 months of Yahoo Finance ^NSEI 60-minute candles with modeled ATM+1 weekly option delta/theta. Connect Fyers for real 5-minute 1-year candles.';
 
       if (hasFyers && rawTf !== '60d_5m') {
-        const endSec = getLastCompleted5mBoundarySec();
+        const endSec = getLastCompletedBoundarySec(300);
         const chunkDays = 91;
         const collected: NiftyCandle[] = [];
         for (let i = 3; i >= 0; i--) {
@@ -890,7 +954,7 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
             if (hResp.ok) {
               const hJson = (await hResp.json()) as { s?: string; candles?: number[][] };
               if (hJson.s === 'ok' && Array.isArray(hJson.candles)) {
-                collected.push(...filterCompletedNse5m(parseFyersHistoryCandles(hJson.candles), endSec));
+                collected.push(...filterCompletedNseBars(parseFyersHistoryCandles(hJson.candles), endSec, 300, '15:25'));
               }
             }
           } catch {

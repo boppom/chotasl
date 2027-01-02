@@ -25,9 +25,11 @@ export interface NiftyOptionStrikeRow {
 }
 
 export type NiftyStrikeMode = 'ATM' | 'ATM+1' | 'ITM-1';
+export type NiftyTimeframe = '5m' | '15m';
 
 export interface NiftyMarketPayload {
   ok: boolean;
+  timeframe?: NiftyTimeframe;
   source: 'fyers' | 'yahoo_fallback';
   volumeSource: 'index' | 'futures_proxy' | 'unavailable';
   futuresSymbol?: string | null;
