@@ -1525,18 +1525,46 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
 
         <div className="p-3 rounded-xl bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-900/60 space-y-0.5">
           <div className="text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
-            {config.strikeMode} Strike ({data?.lotSize ?? 65} qty)
+            {config.strikeMode} Favored ({data?.lotSize ?? 65} qty)
           </div>
-          <div className="text-xs font-bold font-mono tabular-nums text-slate-900 dark:text-white leading-5">
-            {data?.recommendedCeStrike && data?.recommendedPeStrike
-              ? `CE ${data.recommendedCeStrike} · PE ${data.recommendedPeStrike}`
-              : (data?.atmStrike ?? '—')}
-          </div>
-          <div className="text-[10px] font-mono text-slate-600 dark:text-slate-300 truncate">
-            {data?.recommendedCe && data?.recommendedPe
-              ? `CE ₹${data.recommendedCe.ltp.toFixed(1)} · PE ₹${data.recommendedPe.ltp.toFixed(1)}`
-              : 'Connect Fyers for chain'}
-          </div>
+          {(() => {
+            const side =
+              evaluation.signal === 'BUY_CE' || evaluation.armedSetup?.side === 'CE'
+                ? 'CE'
+                : evaluation.signal === 'BUY_PE' || evaluation.armedSetup?.side === 'PE'
+                  ? 'PE'
+                  : mtfAlignment === 'CE'
+                    ? 'CE'
+                    : mtfAlignment === 'PE'
+                      ? 'PE'
+                      : null;
+            if (!side) {
+              return (
+                <>
+                  <div className="text-xs font-bold font-mono text-amber-700 dark:text-amber-300 leading-5">
+                    WAIT (Mixed)
+                  </div>
+                  <div className="text-[10px] font-mono text-slate-500 dark:text-slate-400 truncate">
+                    5m {tf5Summary.alignment} · 15m {tf15Summary.alignment}
+                  </div>
+                </>
+              );
+            }
+            const strike = side === 'CE' ? data?.recommendedCeStrike : data?.recommendedPeStrike;
+            const leg = side === 'CE' ? data?.recommendedCe : data?.recommendedPe;
+            return (
+              <>
+                <div className={`text-xs font-bold font-mono tabular-nums leading-5 ${
+                  side === 'CE' ? 'text-emerald-700 dark:text-emerald-300' : 'text-red-700 dark:text-red-300'
+                }`}>
+                  {strike ? `${strike} ${side}` : side}
+                </div>
+                <div className="text-[10px] font-mono text-slate-600 dark:text-slate-300 truncate">
+                  {leg ? `LTP ₹${leg.ltp.toFixed(1)}` : 'Connect Fyers for chain'}
+                </div>
+              </>
+            );
+          })()}
         </div>
       </section>
 
@@ -1629,7 +1657,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
           </p>
         </div>
 
-        {/* Quick Manual Strike Execution Desk (1-Click Copy + 1-Click Buy CE/PE) */}
+        {/* Quick Manual Strike Execution Desk (Single Strike by Trend & Entry Condition) */}
         <div className="xl:col-span-7 p-4 rounded-2xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -1637,7 +1665,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
                 Quick Manual Strike Desk (No Start Algo Needed)
               </h2>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                Copy exact Fyers ticker or place a 1-click {config.mode === 'live' ? 'LIVE Fyers LIMIT' : 'PAPER'} buy order directly · {config.strikeMode} · {config.lots}L ({Math.max(1, config.lots) * (data?.lotSize || 65)} qty)
+                Shows only the single strike matching trend &amp; entry condition · {config.strikeMode} · {config.lots}L ({Math.max(1, config.lots) * (data?.lotSize || 65)} qty)
               </p>
             </div>
             <span className={`font-mono text-[10px] font-bold px-2 py-0.5 rounded-md ${
@@ -1649,158 +1677,226 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
             </span>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            {(['CE', 'PE'] as const).map((side) => {
-              const isCe = side === 'CE';
-              const leg = isCe ? data?.recommendedCe : data?.recommendedPe;
-              const strike = isCe
-                ? (data?.recommendedCeStrike ?? data?.atmStrike ?? null)
-                : (data?.recommendedPeStrike ?? data?.atmStrike ?? null);
-              const ticker = leg?.symbol || (strike ? `NIFTY ${strike} ${side}` : `NIFTY ${side}`);
-              const shortStrike = strike ? `${strike} ${side}` : side;
-              const displayLtp =
-                optionChartSide === side && liveOptTick && liveOptTick > 0
-                  ? liveOptTick
-                  : leg?.ltp ?? 0;
-              const sideQty = Math.max(1, config.lots) * (data?.lotSize || 65);
-              const stMatchesSide = primaryTfSummary.alignment === (isCe ? 'BULLISH' : 'BEARISH');
-              const stSignalOnSide =
-                evaluation.signal === (isCe ? 'BUY_CE' : 'BUY_PE')
-                  ? `ST BUY ${side}`
-                  : evaluation.armedSetup?.side === side
-                    ? `ST ARMED ${side}`
-                    : stMatchesSide
-                      ? `ST ${timeframe} ${isCe ? 'BULLISH' : 'BEARISH'}`
-                      : `NO ST ${side} SIGNAL`;
-              const sideBreadthOk = isCe ? ceBreadthOk : peBreadthOk;
-              const disabledBuy =
-                !data ||
-                busyOrder ||
-                Boolean(activePosition) ||
-                (config.mode === 'live' && (!fyersStatus?.configured || !liveConfirmed || !leg?.symbol));
-
-              return (
-                <div
-                  key={side}
-                  className={`p-3 rounded-xl border space-y-2.5 ${
-                    isCe
-                      ? 'bg-emerald-50/45 dark:bg-emerald-950/20 border-emerald-200 dark:border-emerald-900/60'
-                      : 'bg-red-50/45 dark:bg-red-950/20 border-red-200 dark:border-red-900/60'
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5 min-w-0">
-                      <span className={`font-mono text-[11px] font-bold px-1.5 py-0.5 rounded ${
-                        isCe
-                          ? 'bg-emerald-600 text-white'
-                          : 'bg-red-600 text-white'
-                      }`}>
-                        {side}
-                      </span>
-                      <span className="font-mono text-xs font-bold text-slate-900 dark:text-white truncate">
-                        {shortStrike}
-                      </span>
-                    </div>
-                    <span className={`font-mono text-[10px] font-bold px-1.5 py-0.5 rounded whitespace-nowrap ${
-                      evaluation.signal === (isCe ? 'BUY_CE' : 'BUY_PE')
-                        ? isCe
-                          ? 'bg-emerald-600 text-white'
-                          : 'bg-red-600 text-white'
-                        : stMatchesSide
-                          ? isCe
-                            ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/60 dark:text-emerald-200'
-                            : 'bg-red-100 text-red-800 dark:bg-red-900/60 dark:text-red-200'
-                          : 'bg-slate-200/80 text-slate-600 dark:bg-slate-800 dark:text-slate-300'
-                    }`}>
-                      {stSignalOnSide}
-                    </span>
-                  </div>
-
-                  {/* Fyers Ticker + One-Click Copy */}
-                  <div className="flex items-center gap-1.5">
-                    <div className="flex-1 min-w-0 px-2 py-1.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-[11px] font-semibold text-slate-800 dark:text-slate-100 truncate" title={ticker}>
-                      {ticker}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void copyStrikeText(`${side}_TICKER`, ticker)}
-                      className="min-h-[30px] inline-flex items-center gap-1 px-2 text-[11px] font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 shrink-0"
-                      title={`Copy ${ticker}`}
-                    >
-                      {copiedKey === `${side}_TICKER` ? (
-                        <>
-                          <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                          <span className="text-emerald-700 dark:text-emerald-400">Copied</span>
-                        </>
-                      ) : (
-                        <>
-                          <Copy className="w-3.5 h-3.5" />
-                          Copy
-                        </>
-                      )}
-                    </button>
-                  </div>
-
-                  <div className="flex items-center justify-between text-[11px] font-mono tabular-nums text-slate-600 dark:text-slate-300">
-                    <span>
-                      LTP: <strong className="text-slate-900 dark:text-white">{displayLtp > 0 ? `₹${displayLtp.toFixed(2)}` : '—'}</strong>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => void copyStrikeText(`${side}_STRIKE`, shortStrike)}
-                      className="text-[10px] underline decoration-dotted hover:text-slate-900 dark:hover:text-white"
-                      title={`Copy ${shortStrike}`}
-                    >
-                      {copiedKey === `${side}_STRIKE` ? 'Strike copied!' : `Copy "${shortStrike}"`}
-                    </button>
-                  </div>
-
-                  <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-slate-500 dark:text-slate-400">
-                    <span>
-                      Qty {sideQty} · SL −{config.slPoints} / Tgt +{config.targetPoints}
-                    </span>
-                    <span className={sideBreadthOk ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-red-600 dark:text-red-400 font-semibold'}>
-                      {!breadthFilterOn ? 'A/D off' : sideBreadthOk ? 'A/D ✓' : 'A/D ✗'}
-                    </span>
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={disabledBuy}
-                    onClick={() =>
-                      void executeEntry(
-                        side,
-                        evaluation.candleTime || `${data?.sessionDate ?? ''} ${nowIstHm()}`,
-                        `Manual 1-click BUY ${side} (${ticker}) · ${timeframe} ST: ${primaryTfSummary.stBuyBadge} · 5m/15m: ${mtfAlignment === 'CE' ? 'ALIGNED CE' : mtfAlignment === 'PE' ? 'ALIGNED PE' : 'MISMATCH'}`,
-                        evaluation.armedSetup?.side === side ? evaluation.armedSetup.triggerPrice : effectiveSpotLtp || undefined
-                      )
+          {(() => {
+            const desk =
+              evaluation.signal === 'BUY_CE'
+                ? {
+                    side: 'CE' as const,
+                    badge: 'ST BUY CE',
+                    sourceLabel: `${timeframe} Entry Triggered`,
+                    detail: `Active ${timeframe} Dual-ST + entry rule triggered a bullish CE signal.`,
+                  }
+                : evaluation.signal === 'BUY_PE'
+                  ? {
+                      side: 'PE' as const,
+                      badge: 'ST BUY PE',
+                      sourceLabel: `${timeframe} Entry Triggered`,
+                      detail: `Active ${timeframe} Dual-ST + entry rule triggered a bearish PE signal.`,
                     }
-                    className={`w-full min-h-[38px] inline-flex items-center justify-center gap-1.5 px-3 text-xs font-bold rounded-xl text-white transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
-                      isCe
-                        ? 'bg-emerald-700 hover:bg-emerald-600'
-                        : 'bg-red-700 hover:bg-red-600'
-                    }`}
-                  >
-                    {isCe ? <ArrowUpRight className="w-4 h-4" /> : <ArrowDownRight className="w-4 h-4" />}
-                    {activePosition
-                      ? 'Position Active'
-                      : busyOrder
-                        ? 'Sending…'
-                        : `BUY ${shortStrike}${displayLtp > 0 ? ` @ ₹${displayLtp.toFixed(1)}` : ''}`}
-                  </button>
-                  {config.mode === 'live' && (!fyersStatus?.configured || !liveConfirmed || !leg?.symbol) && (
-                    <div className="text-[10px] text-amber-700 dark:text-amber-300">
-                      {!fyersStatus?.configured
-                        ? 'Connect Fyers to place live orders.'
-                        : !liveConfirmed
-                          ? 'Tick Live confirmation above to unlock 1-click live buy.'
-                          : 'Waiting for live option chain ticker.'}
-                    </div>
-                  )}
+                  : evaluation.armedSetup?.side === 'CE'
+                    ? {
+                        side: 'CE' as const,
+                        badge: 'ST ARMED CE',
+                        sourceLabel: `${timeframe} Armed Breakout`,
+                        detail: `Armed bullish CE setup — watch spot breakout above ₹${evaluation.armedSetup.triggerPrice.toFixed(1)}.`,
+                      }
+                    : evaluation.armedSetup?.side === 'PE'
+                      ? {
+                          side: 'PE' as const,
+                          badge: 'ST ARMED PE',
+                          sourceLabel: `${timeframe} Armed Breakdown`,
+                          detail: `Armed bearish PE setup — watch spot breakdown below ₹${evaluation.armedSetup.triggerPrice.toFixed(1)}.`,
+                        }
+                      : mtfAlignment === 'CE'
+                        ? {
+                            side: 'CE' as const,
+                            badge: 'TREND CE ONLY',
+                            sourceLabel: '5m & 15m Aligned Bullish',
+                            detail: 'Both 5m and 15m Dual-ST are bullish — only the CE strike is shown to avoid confusion.',
+                          }
+                        : mtfAlignment === 'PE'
+                          ? {
+                              side: 'PE' as const,
+                              badge: 'TREND PE ONLY',
+                              sourceLabel: '5m & 15m Aligned Bearish',
+                              detail: 'Both 5m and 15m Dual-ST are bearish — only the PE strike is shown to avoid confusion.',
+                            }
+                          : {
+                              side: null,
+                              badge: 'WAIT — NO SIGNAL',
+                              sourceLabel: '5m vs 15m Mismatch',
+                              detail: `5m is ${tf5Summary.alignment} while 15m is ${tf15Summary.alignment}. No CE or PE strike is selected until both timeframes align or an entry condition triggers.`,
+                            };
+
+            if (!desk.side) {
+              return (
+                <div className="p-4 rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/55 dark:bg-amber-950/20 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-mono text-xs font-bold text-amber-800 dark:text-amber-200">
+                      {desk.sourceLabel}
+                    </span>
+                    <span className="font-mono text-[10px] font-bold px-2 py-0.5 rounded bg-amber-200/80 text-amber-900 dark:bg-amber-900/70 dark:text-amber-200">
+                      {desk.badge}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-700 dark:text-slate-300 leading-relaxed">
+                    {desk.detail}
+                  </p>
+                  <div className="flex flex-wrap items-center gap-3 pt-1 text-[11px] font-mono">
+                    <span className={tf5Summary.alignment === 'BULLISH' ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : tf5Summary.alignment === 'BEARISH' ? 'text-red-700 dark:text-red-400 font-semibold' : 'text-slate-600 dark:text-slate-300'}>
+                      5m: {tf5Summary.alignment}
+                    </span>
+                    <span className={tf15Summary.alignment === 'BULLISH' ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : tf15Summary.alignment === 'BEARISH' ? 'text-red-700 dark:text-red-400 font-semibold' : 'text-slate-600 dark:text-slate-300'}>
+                      15m: {tf15Summary.alignment}
+                    </span>
+                    {breadth && (
+                      <span className={breadth.bias === 'BULLISH' ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : breadth.bias === 'BEARISH' ? 'text-red-700 dark:text-red-400 font-semibold' : 'text-slate-600 dark:text-slate-300'}>
+                        A/D: {breadth.advances}↑ / {breadth.declines}↓ ({breadth.bias})
+                      </span>
+                    )}
+                  </div>
                 </div>
               );
-            })}
-          </div>
+            }
+
+            const side = desk.side;
+            const isCe = side === 'CE';
+            const leg = isCe ? data?.recommendedCe : data?.recommendedPe;
+            const strike = isCe
+              ? (data?.recommendedCeStrike ?? data?.atmStrike ?? null)
+              : (data?.recommendedPeStrike ?? data?.atmStrike ?? null);
+            const ticker = leg?.symbol || (strike ? `NIFTY ${strike} ${side}` : `NIFTY ${side}`);
+            const shortStrike = strike ? `${strike} ${side}` : side;
+            const displayLtp =
+              optionChartSide === side && liveOptTick && liveOptTick > 0
+                ? liveOptTick
+                : leg?.ltp ?? 0;
+            const sideQty = Math.max(1, config.lots) * (data?.lotSize || 65);
+            const sideBreadthOk = isCe ? ceBreadthOk : peBreadthOk;
+            const disabledBuy =
+              !data ||
+              busyOrder ||
+              Boolean(activePosition) ||
+              (config.mode === 'live' && (!fyersStatus?.configured || !liveConfirmed || !leg?.symbol));
+
+            return (
+              <div
+                className={`p-4 rounded-xl border space-y-3 ${
+                  isCe
+                    ? 'bg-emerald-50/50 dark:bg-emerald-950/20 border-emerald-300 dark:border-emerald-800/70'
+                    : 'bg-red-50/50 dark:bg-red-950/20 border-red-300 dark:border-red-800/70'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    <span className={`font-mono text-xs font-bold px-2 py-0.5 rounded ${
+                      isCe ? 'bg-emerald-600 text-white' : 'bg-red-600 text-white'
+                    }`}>
+                      {side}
+                    </span>
+                    <span className="font-mono text-base font-bold text-slate-900 dark:text-white truncate">
+                      {shortStrike}
+                    </span>
+                    <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                      {desk.sourceLabel}
+                    </span>
+                  </div>
+                  <span className={`font-mono text-[10px] font-bold px-2 py-0.5 rounded whitespace-nowrap ${
+                    isCe ? 'bg-emerald-600 text-white' : 'bg-red-600 text-white'
+                  }`}>
+                    {desk.badge}
+                  </span>
+                </div>
+
+                <p className="text-xs text-slate-600 dark:text-slate-300">
+                  {desk.detail}
+                </p>
+
+                {/* Fyers Ticker + One-Click Copy */}
+                <div className="flex flex-wrap sm:flex-nowrap items-center gap-2">
+                  <div
+                    className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 font-mono text-xs font-semibold text-slate-900 dark:text-slate-100 truncate"
+                    title={ticker}
+                  >
+                    {ticker}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void copyStrikeText(`${side}_TICKER`, ticker)}
+                    className="min-h-[34px] inline-flex items-center gap-1.5 px-3 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 shrink-0"
+                    title={`Copy ${ticker}`}
+                  >
+                    {copiedKey === `${side}_TICKER` ? (
+                      <>
+                        <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                        <span className="text-emerald-700 dark:text-emerald-400">Copied</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="w-3.5 h-3.5" />
+                        Copy Ticker
+                      </>
+                    )}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => void copyStrikeText(`${side}_STRIKE`, shortStrike)}
+                    className="min-h-[34px] inline-flex items-center gap-1 px-2.5 text-xs font-semibold rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 shrink-0"
+                    title={`Copy ${shortStrike}`}
+                  >
+                    {copiedKey === `${side}_STRIKE` ? 'Strike copied!' : `Copy ${shortStrike}`}
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-mono tabular-nums text-slate-700 dark:text-slate-300">
+                  <span>
+                    LTP: <strong className="text-slate-900 dark:text-white">{displayLtp > 0 ? `₹${displayLtp.toFixed(2)}` : '—'}</strong>
+                    {' · '}Qty {sideQty} · SL −{config.slPoints} / Tgt +{config.targetPoints}
+                  </span>
+                  <span className={sideBreadthOk ? 'text-emerald-700 dark:text-emerald-400 font-semibold' : 'text-red-600 dark:text-red-400 font-semibold'}>
+                    {!breadthFilterOn
+                      ? 'A/D Filter Off'
+                      : sideBreadthOk
+                        ? `A/D Supported (${breadth?.advances ?? 0}↑/${breadth?.declines ?? 0}↓)`
+                        : `A/D Mismatch (${breadth?.advances ?? 0}↑/${breadth?.declines ?? 0}↓)`}
+                  </span>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={disabledBuy}
+                  onClick={() =>
+                    void executeEntry(
+                      side,
+                      evaluation.candleTime || `${data?.sessionDate ?? ''} ${nowIstHm()}`,
+                      `Manual 1-click BUY ${side} (${ticker}) · ${desk.sourceLabel} · ${desk.badge}`,
+                      evaluation.armedSetup?.side === side ? evaluation.armedSetup.triggerPrice : effectiveSpotLtp || undefined
+                    )
+                  }
+                  className={`w-full min-h-[42px] inline-flex items-center justify-center gap-1.5 px-4 text-sm font-bold rounded-xl text-white transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                    isCe ? 'bg-emerald-700 hover:bg-emerald-600' : 'bg-red-700 hover:bg-red-600'
+                  }`}
+                >
+                  {isCe ? <ArrowUpRight className="w-4 h-4" /> : <ArrowDownRight className="w-4 h-4" />}
+                  {activePosition
+                    ? 'Position Active'
+                    : busyOrder
+                      ? 'Sending…'
+                      : `BUY ${shortStrike}${displayLtp > 0 ? ` @ ₹${displayLtp.toFixed(1)}` : ''} (${config.mode === 'live' ? 'LIVE Fyers LIMIT' : 'PAPER'})`}
+                </button>
+
+                {config.mode === 'live' && (!fyersStatus?.configured || !liveConfirmed || !leg?.symbol) && (
+                  <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                    {!fyersStatus?.configured
+                      ? 'Connect Fyers to place live orders.'
+                      : !liveConfirmed
+                        ? 'Tick Live confirmation above to unlock 1-click live buy.'
+                        : 'Waiting for live option chain ticker.'}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
       </section>
 
