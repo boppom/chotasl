@@ -79,6 +79,7 @@ export interface NiftyBreadthPayload {
 
 export interface NiftyAlgoConfig {
   mode: 'paper' | 'live';
+  entryOrderMode?: 'AUTO_SL_LIMIT' | 'LIMIT';
   strikeMode: NiftyStrikeMode;
   selectedExpiry: string; // expiry timestamp string or '' for nearest active weekly
   lots: number;
@@ -99,6 +100,7 @@ export interface NiftyAlgoConfig {
 
 export const DEFAULT_NIFTY_CONFIG: NiftyAlgoConfig = {
   mode: 'paper',
+  entryOrderMode: 'AUTO_SL_LIMIT',
   strikeMode: 'ATM+1',
   selectedExpiry: '',
   lots: 1,
@@ -608,13 +610,14 @@ export interface NiftyFyersOrderFeedItem {
   id: string;
   brokerOrderId: string;
   mode: 'live' | 'paper';
-  orderType: 'LIMIT' | 'MARKET';
+  orderType: 'LIMIT' | 'STOP_LIMIT' | 'MARKET';
   side: 'BUY' | 'SELL';
   signalType: 'CE' | 'PE';
   optionSymbol: string;
   strike: number;
   qty: number;
   lots: number;
+  stopPrice?: number;
   limitPrice: number;
   fillPrice: number;
   slippagePts: number;

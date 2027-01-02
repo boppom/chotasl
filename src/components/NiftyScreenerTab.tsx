@@ -97,6 +97,8 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
   const [crossData, setCrossData] = useState<NiftyMarketPayload | null>(null);
   const [crossLoading, setCrossLoading] = useState(false);
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
+  const [manualStopInput, setManualStopInput] = useState<string>('');
+  const [manualLimitBufPct, setManualLimitBufPct] = useState<number>(1);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [activePosition, setActivePosition] = useState<NiftyActivePosition | null>(null);
@@ -756,12 +758,46 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
   const newestActionableAlertId =
     sessionAlerts.find((a) => a.status === 'TRIGGERED' || a.status === 'ARMED')?.id ?? null;
 
+  const roundTick = (n: number) => Number((Math.round(n * 20) / 20).toFixed(2));
+
+  const resolveSignalCandleHigh = useCallback(
+    (side: 'CE' | 'PE', candleTime?: string) => {
+      if (optionChartSide !== side || optChartCandles.length === 0) {
+        return { high: 0, timeHm: '', matchedBar: false, isEstimated: true };
+      }
+      const hmMatch = String(candleTime ?? '').match(/(\d{2}:\d{2})$/);
+      const targetHm = hmMatch ? hmMatch[1] : '';
+      let picked: NiftyCandle | null = null;
+      let matchedBar = false;
+      if (targetHm) {
+        for (let i = optChartCandles.length - 1; i >= 0; i--) {
+          if (optChartCandles[i].timeHm === targetHm) {
+            picked = optChartCandles[i];
+            matchedBar = true;
+            break;
+          }
+        }
+      }
+      if (!picked) {
+        picked = optChartCandles[optChartCandles.length - 1];
+      }
+      return {
+        high: picked && picked.high > 0 ? roundTick(picked.high) : 0,
+        timeHm: picked?.timeHm ?? '',
+        matchedBar,
+        isEstimated: optChartSource !== 'fyers',
+      };
+    },
+    [optionChartSide, optChartCandles, optChartSource]
+  );
+
   const executeEntry = useCallback(
     async (
       signalType: 'CE' | 'PE',
       candleTime: string,
       reason: string,
-      spotTrigger?: number
+      spotTrigger?: number,
+      orderOpts?: { triggerHigh?: number; limitPrice?: number; forceOrderType?: 'LIMIT' | 'STOP_LIMIT' }
     ) => {
       if (!data || busyOrder || activePosRef.current) return;
       const leg = signalType === 'CE' ? data.recommendedCe : data.recommendedPe;
@@ -783,8 +819,29 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
             : 118;
       const lotSize = data.lotSize || 65;
       const qty = Math.max(1, config.lots) * lotSize;
-      const slEst = Number(Math.max(0.05, entryLtp - config.slPoints).toFixed(2));
-      const tgtEst = Number((entryLtp + config.targetPoints).toFixed(2));
+      const entryOrderMode = config.entryOrderMode ?? 'AUTO_SL_LIMIT';
+      const autoHighInfo = resolveSignalCandleHigh(signalType, candleTime);
+      const explicitHigh =
+        orderOpts?.triggerHigh && orderOpts.triggerHigh > 0
+          ? roundTick(orderOpts.triggerHigh)
+          : autoHighInfo.high;
+      const wantSlLimit =
+        orderOpts?.forceOrderType === 'STOP_LIMIT'
+          ? explicitHigh > 0
+          : orderOpts?.forceOrderType === 'LIMIT'
+            ? false
+            : entryOrderMode === 'AUTO_SL_LIMIT' && explicitHigh > 0 && entryLtp < explicitHigh;
+      const submitOrderType: 'STOP_LIMIT' | 'LIMIT' = wantSlLimit ? 'STOP_LIMIT' : 'LIMIT';
+      const submitStopPrice = submitOrderType === 'STOP_LIMIT' ? explicitHigh : 0;
+      const submitLimitPrice =
+        submitOrderType === 'STOP_LIMIT'
+          ? orderOpts?.limitPrice && orderOpts.limitPrice >= submitStopPrice
+            ? roundTick(orderOpts.limitPrice)
+            : roundTick(Math.max(submitStopPrice + 0.05, submitStopPrice * (1 + Math.max(0.1, manualLimitBufPct) / 100)))
+          : roundTick(entryLtp);
+      const slBasis = submitOrderType === 'STOP_LIMIT' ? submitStopPrice : entryLtp;
+      const slEst = Number(Math.max(0.05, slBasis - config.slPoints).toFixed(2));
+      const tgtEst = Number((slBasis + config.targetPoints).toFixed(2));
       const submittedAtFallback = `${data.sessionDate} ${nowIstHms()} IST`;
 
       // Advance / Decline Market Breadth Entry Guard (block trade if breadth mismatches CE/PE direction)
@@ -797,14 +854,15 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
             id: `OF-BD-${Date.now().toString(36)}`,
             brokerOrderId: 'BREADTH_SKIP',
             mode: config.mode,
-            orderType: 'LIMIT',
+            orderType: submitOrderType,
             side: 'BUY',
             signalType,
             optionSymbol: symbol,
             strike: selectedStrike,
             qty,
             lots: config.lots,
-            limitPrice: entryLtp,
+            stopPrice: submitStopPrice || undefined,
+            limitPrice: submitLimitPrice,
             fillPrice: 0,
             slippagePts: 0,
             spotTrigger,
@@ -829,14 +887,15 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
             id: `OF-${Date.now().toString(36)}`,
             brokerOrderId: 'BLOCKED',
             mode: 'live',
-            orderType: 'LIMIT',
+            orderType: submitOrderType,
             side: 'BUY',
             signalType,
             optionSymbol: symbol,
             strike: selectedStrike,
             qty,
             lots: config.lots,
-            limitPrice: entryLtp,
+            stopPrice: submitStopPrice || undefined,
+            limitPrice: submitLimitPrice,
             fillPrice: 0,
             slippagePts: 0,
             spotTrigger,
@@ -862,11 +921,13 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             mode: config.mode,
-            orderType: 'LIMIT', // Zero-slippage direct LIMIT order at live quote LTP
+            orderType: submitOrderType,
             side: 'BUY',
             symbol,
             qty,
             price: entryLtp,
+            stopPrice: submitOrderType === 'STOP_LIMIT' ? submitStopPrice : undefined,
+            limitPrice: submitLimitPrice,
             slPoints: config.slPoints,
             tpPoints: config.targetPoints,
             confirmLive: config.mode === 'live' && liveConfirmed,
@@ -874,8 +935,9 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
         });
         const json = (await resp.json()) as {
           ok?: boolean;
-          orderType?: 'LIMIT' | 'MARKET';
+          orderType?: 'LIMIT' | 'STOP_LIMIT' | 'MARKET';
           brokerOrderId?: string;
+          stopPrice?: number;
           limitPrice?: number;
           fillPrice?: number;
           slippagePts?: number;
@@ -884,7 +946,8 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
           message?: string;
           error?: string;
         };
-        const orderLimit = Number(json.limitPrice) > 0 ? Number(json.limitPrice) : entryLtp;
+        const orderStop = Number(json.stopPrice) > 0 ? Number(json.stopPrice) : submitStopPrice;
+        const orderLimit = Number(json.limitPrice) > 0 ? Number(json.limitPrice) : submitLimitPrice;
         const tsIst = json.submittedAtIst || submittedAtFallback;
 
         if (!resp.ok || !json.ok) {
@@ -893,13 +956,14 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
               id: `OF-${Date.now().toString(36)}`,
               brokerOrderId: json.brokerOrderId || 'REJECTED',
               mode: config.mode,
-              orderType: json.orderType || 'LIMIT',
+              orderType: json.orderType || submitOrderType,
               side: 'BUY',
               signalType,
               optionSymbol: symbol,
               strike: selectedStrike,
               qty,
               lots: config.lots,
+              stopPrice: orderStop || undefined,
               limitPrice: orderLimit,
               fillPrice: 0,
               slippagePts: 0,
@@ -943,13 +1007,14 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
             id: `OF-${Date.now().toString(36)}`,
             brokerOrderId: json.brokerOrderId || 'OK',
             mode: config.mode,
-            orderType: json.orderType || 'LIMIT',
+            orderType: json.orderType || submitOrderType,
             side: 'BUY',
             signalType,
             optionSymbol: symbol,
             strike: selectedStrike,
             qty,
             lots: config.lots,
+            stopPrice: orderStop || undefined,
             limitPrice: orderLimit,
             fillPrice: fill,
             slippagePts: Number(json.slippagePts ?? 0),
@@ -960,13 +1025,20 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
             status: json.brokerStatus || (config.mode === 'live' ? 'SUBMITTED' : 'SIMULATED'),
             submittedAtIst: tsIst,
             candleTime,
-            message: json.message || `${config.mode.toUpperCase()} LIMIT BUY @ ₹${fill.toFixed(2)}`,
+            message:
+              json.message ||
+              ((json.orderType || submitOrderType) === 'STOP_LIMIT'
+                ? `${config.mode.toUpperCase()} SL-LIMIT BUY Trig ₹${orderStop.toFixed(2)} → Limit ₹${orderLimit.toFixed(2)}`
+                : `${config.mode.toUpperCase()} LIMIT BUY @ ₹${fill.toFixed(2)}`),
         };
         setOrderFeed((prev) => [okItem, ...prev].slice(0, 60));
         appendLog({
           candleTime,
           action: signalType === 'CE' ? 'BUY_CE' : 'BUY_PE',
-          message: `${config.mode.toUpperCase()} LIMIT BUY ${symbol} (${qty} qty) @ ₹${fill.toFixed(2)} (0 slippage · ID: ${json.brokerOrderId || 'OK'}) · SL ₹${pos.slPrice.toFixed(2)} · Tgt ₹${pos.targetPrice.toFixed(2)} — ${reason}`,
+          message:
+            (json.orderType || submitOrderType) === 'STOP_LIMIT'
+              ? `${config.mode.toUpperCase()} SL-LIMIT BUY ${symbol} (${qty} qty) · Trigger ₹${orderStop.toFixed(2)} → Limit ₹${orderLimit.toFixed(2)} (ID: ${json.brokerOrderId || 'OK'}) · SL ₹${pos.slPrice.toFixed(2)} · Tgt ₹${pos.targetPrice.toFixed(2)} — ${reason}`
+              : `${config.mode.toUpperCase()} LIMIT BUY ${symbol} (${qty} qty) @ ₹${fill.toFixed(2)} (0 slippage · ID: ${json.brokerOrderId || 'OK'}) · SL ₹${pos.slPrice.toFixed(2)} · Tgt ₹${pos.targetPrice.toFixed(2)} — ${reason}`,
         });
       } catch {
         appendLog({ candleTime, action: 'ERROR', message: 'Network error placing NIFTY order.' });
@@ -974,7 +1046,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
         setBusyOrder(false);
       }
     },
-    [data, busyOrder, config, fyersStatus?.configured, liveConfirmed, optionChartSide, liveOptTick, breadth, appendLog]
+    [data, busyOrder, config, fyersStatus?.configured, liveConfirmed, optionChartSide, liveOptTick, breadth, appendLog, resolveSignalCandleHigh, manualLimitBufPct]
   );
 
   const executeExit = useCallback(
@@ -1862,38 +1934,173 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
                   </span>
                 </div>
 
-                <button
-                  type="button"
-                  disabled={disabledBuy}
-                  onClick={() =>
-                    void executeEntry(
-                      side,
-                      evaluation.candleTime || `${data?.sessionDate ?? ''} ${nowIstHm()}`,
-                      `Manual 1-click BUY ${side} (${ticker}) · ${desk.sourceLabel} · ${desk.badge}`,
-                      evaluation.armedSetup?.side === side ? evaluation.armedSetup.triggerPrice : effectiveSpotLtp || undefined
-                    )
-                  }
-                  className={`w-full min-h-[42px] inline-flex items-center justify-center gap-1.5 px-4 text-sm font-bold rounded-xl text-white transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
-                    isCe ? 'bg-emerald-700 hover:bg-emerald-600' : 'bg-red-700 hover:bg-red-600'
-                  }`}
-                >
-                  {isCe ? <ArrowUpRight className="w-4 h-4" /> : <ArrowDownRight className="w-4 h-4" />}
-                  {activePosition
-                    ? 'Position Active'
-                    : busyOrder
-                      ? 'Sending…'
-                      : `BUY ${shortStrike}${displayLtp > 0 ? ` @ ₹${displayLtp.toFixed(1)}` : ''} (${config.mode === 'live' ? 'LIVE Fyers LIMIT' : 'PAPER'})`}
-                </button>
+                {(() => {
+                  const entryOrderMode = config.entryOrderMode ?? 'AUTO_SL_LIMIT';
+                  const autoHighInfo = resolveSignalCandleHigh(side, evaluation.candleTime);
+                  const customStopVal = Number(manualStopInput);
+                  const effectiveStopHigh =
+                    manualStopInput.trim() !== '' && Number.isFinite(customStopVal) && customStopVal > 0
+                      ? roundTick(customStopVal)
+                      : autoHighInfo.high;
+                  const useSlLimit =
+                    entryOrderMode === 'AUTO_SL_LIMIT' &&
+                    effectiveStopHigh > 0 &&
+                    displayLtp > 0 &&
+                    displayLtp < effectiveStopHigh;
+                  const computedLimit = useSlLimit
+                    ? roundTick(Math.max(effectiveStopHigh + 0.05, effectiveStopHigh * (1 + Math.max(0.1, manualLimitBufPct) / 100)))
+                    : roundTick(displayLtp);
 
-                {config.mode === 'live' && (!fyersStatus?.configured || !liveConfirmed || !leg?.symbol) && (
-                  <div className="text-[11px] text-amber-700 dark:text-amber-300">
-                    {!fyersStatus?.configured
-                      ? 'Connect Fyers to place live orders.'
-                      : !liveConfirmed
-                        ? 'Tick Live confirmation above to unlock 1-click live buy.'
-                        : 'Waiting for live option chain ticker.'}
-                  </div>
-                )}
+                  return (
+                    <div className="space-y-2.5 pt-2 border-t border-slate-200/70 dark:border-slate-800/80">
+                      {/* Entry Order Mode: Auto SL-Limit vs Direct LIMIT */}
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="inline-flex p-0.5 rounded-lg bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-[10px] font-mono">
+                          <button
+                            type="button"
+                            onClick={() => updateConfig({ entryOrderMode: 'AUTO_SL_LIMIT' })}
+                            className={`px-2 py-1 rounded font-bold transition-colors ${
+                              entryOrderMode === 'AUTO_SL_LIMIT'
+                                ? 'bg-indigo-600 text-white'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                            }`}
+                          >
+                            SL-Limit (Signal High)
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => updateConfig({ entryOrderMode: 'LIMIT' })}
+                            className={`px-2 py-1 rounded font-bold transition-colors ${
+                              entryOrderMode === 'LIMIT'
+                                ? 'bg-slate-800 dark:bg-slate-700 text-white'
+                                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                            }`}
+                          >
+                            Direct LIMIT
+                          </button>
+                        </div>
+
+                        <span className={`font-mono text-[10px] font-bold px-2 py-0.5 rounded ${
+                          useSlLimit
+                            ? 'bg-indigo-100 text-indigo-800 dark:bg-indigo-950/60 dark:text-indigo-300'
+                            : 'bg-sky-100 text-sky-800 dark:bg-sky-950/60 dark:text-sky-300'
+                        }`}>
+                          {useSlLimit
+                            ? 'SL-LIMIT (Fyers Type 4)'
+                            : entryOrderMode === 'AUTO_SL_LIMIT' && effectiveStopHigh > 0 && displayLtp >= effectiveStopHigh
+                              ? 'HIGH CROSSED → BUY LIMIT'
+                              : 'BUY LIMIT (Fyers Type 1)'}
+                        </span>
+                      </div>
+
+                      {entryOrderMode === 'AUTO_SL_LIMIT' && (
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-[11px]">
+                          <label className="space-y-0.5 sm:col-span-2">
+                            <span className="text-[10px] font-medium text-slate-600 dark:text-slate-300 flex items-center justify-between gap-2">
+                              <span>
+                                Signal Closed Candle High (Trigger ₹)
+                                {autoHighInfo.timeHm ? ` · ${autoHighInfo.timeHm} IST${autoHighInfo.isEstimated ? ' Est.' : ''}` : ''}
+                              </span>
+                              {optionChartSide !== side ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setOptionChartSide(side);
+                                    setManualStopInput('');
+                                  }}
+                                  className="text-[10px] font-mono font-bold text-blue-600 dark:text-sky-400 underline"
+                                >
+                                  Load {side} candle high
+                                </button>
+                              ) : manualStopInput !== '' ? (
+                                <button
+                                  type="button"
+                                  onClick={() => setManualStopInput('')}
+                                  className="text-[10px] font-mono text-slate-500 underline"
+                                >
+                                  Reset auto
+                                </button>
+                              ) : null}
+                            </span>
+                            <input
+                              type="number"
+                              step="0.05"
+                              min="0.05"
+                              value={manualStopInput !== '' ? manualStopInput : autoHighInfo.high > 0 ? String(autoHighInfo.high) : ''}
+                              placeholder={displayLtp > 0 ? `e.g. ${roundTick(displayLtp + 2)}` : 'Enter signal candle high'}
+                              onChange={(e) => setManualStopInput(e.target.value)}
+                              className="w-full min-h-[32px] px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs text-slate-900 dark:text-white"
+                            />
+                          </label>
+                          <label className="space-y-0.5">
+                            <span className="text-[10px] font-medium text-slate-600 dark:text-slate-300">
+                              Limit Buffer (%)
+                            </span>
+                            <input
+                              type="number"
+                              step="0.25"
+                              min="0.1"
+                              max="5"
+                              value={manualLimitBufPct}
+                              onChange={(e) => setManualLimitBufPct(Math.max(0.1, Math.min(5, Number(e.target.value) || 1)))}
+                              className="w-full min-h-[32px] px-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 font-mono text-xs text-slate-900 dark:text-white"
+                            />
+                          </label>
+                        </div>
+                      )}
+
+                      {entryOrderMode === 'AUTO_SL_LIMIT' && (
+                        <div className="text-[10px] font-mono text-slate-600 dark:text-slate-300 leading-snug">
+                          {effectiveStopHigh <= 0
+                            ? `Load ${side} option candle high or type the signal closed candle high to arm SL-Limit.`
+                            : useSlLimit
+                              ? `Will push SL-Limit: waits for ${side} to cross ₹${effectiveStopHigh.toFixed(2)}, then buys LIMIT up to ₹${computedLimit.toFixed(2)}.`
+                              : `Option LTP (₹${displayLtp.toFixed(2)}) already crossed signal high (₹${effectiveStopHigh.toFixed(2)}) — auto-switching to BUY LIMIT @ ₹${displayLtp.toFixed(2)}.`}
+                        </div>
+                      )}
+
+                      <button
+                        type="button"
+                        disabled={disabledBuy}
+                        onClick={() =>
+                          void executeEntry(
+                            side,
+                            evaluation.candleTime || `${data?.sessionDate ?? ''} ${nowIstHm()}`,
+                            `Manual 1-click ${useSlLimit ? `SL-LIMIT (Trig ₹${effectiveStopHigh.toFixed(2)} → Lmt ₹${computedLimit.toFixed(2)})` : `BUY LIMIT @ ₹${displayLtp.toFixed(2)}`} ${side} (${ticker}) · ${desk.sourceLabel} · ${desk.badge}`,
+                            evaluation.armedSetup?.side === side ? evaluation.armedSetup.triggerPrice : effectiveSpotLtp || undefined,
+                            {
+                              triggerHigh: entryOrderMode === 'AUTO_SL_LIMIT' && effectiveStopHigh > 0 ? effectiveStopHigh : undefined,
+                              limitPrice: useSlLimit ? computedLimit : undefined,
+                              forceOrderType: entryOrderMode === 'LIMIT' ? 'LIMIT' : undefined,
+                            }
+                          )
+                        }
+                        className={`w-full min-h-[42px] inline-flex items-center justify-center gap-1.5 px-4 text-sm font-bold rounded-xl text-white transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                          isCe ? 'bg-emerald-700 hover:bg-emerald-600' : 'bg-red-700 hover:bg-red-600'
+                        }`}
+                      >
+                        {isCe ? <ArrowUpRight className="w-4 h-4" /> : <ArrowDownRight className="w-4 h-4" />}
+                        {activePosition
+                          ? 'Position Active'
+                          : busyOrder
+                            ? 'Sending…'
+                            : useSlLimit
+                              ? `SL-LIMIT BUY ${shortStrike} · Trig ₹${effectiveStopHigh.toFixed(1)} → Lmt ₹${computedLimit.toFixed(1)}`
+                              : `LIMIT BUY ${shortStrike}${displayLtp > 0 ? ` @ ₹${displayLtp.toFixed(1)}` : ''} (${config.mode === 'live' ? 'LIVE Fyers' : 'PAPER'})`}
+                      </button>
+
+                      {config.mode === 'live' && (!fyersStatus?.configured || !liveConfirmed || !leg?.symbol) && (
+                        <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                          {!fyersStatus?.configured
+                            ? 'Connect Fyers to place live orders.'
+                            : !liveConfirmed
+                              ? 'Tick Live confirmation above to unlock 1-click live buy.'
+                              : 'Waiting for live option chain ticker.'}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
             );
           })()}
@@ -2352,7 +2559,7 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
               Auto-Execution Rules
             </div>
             <div><strong className="text-emerald-700 dark:text-emerald-400">Entry:</strong> RSI(4)/WMA(21) cross + Both ST aligned → break armed high (CE) / low (PE)</div>
-            <div><strong className="text-sky-700 dark:text-sky-400">Order:</strong> Fyers <strong>LIMIT</strong> at live quote (0 slippage) with SL &amp; Target</div>
+            <div><strong className="text-sky-700 dark:text-sky-400">Order:</strong> Auto <strong>SL-Limit</strong> at signal closed candle high (switches to <strong>BUY LIMIT</strong> if LTP already crossed) with SL &amp; Target</div>
             <div><strong className="text-red-700 dark:text-red-400">Exit:</strong> SL {config.slPoints} pts · Tgt {config.targetPoints} pts · {config.trailingSlEnabled ? 'Trail SL · ' : ''}ST(12,1) flip · {config.squareOffHm} auto sq-off</div>
           </div>
         </section>
@@ -2579,12 +2786,23 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
                         <button
                           type="button"
                           disabled={busyOrder}
-                          onClick={() => void executeEntry(item.side, item.candleTime, item.reason, item.spotTrigger)}
+                          onClick={() => {
+                            const sigHigh = resolveSignalCandleHigh(item.side, item.candleTime).high;
+                            void executeEntry(
+                              item.side,
+                              item.candleTime,
+                              item.reason,
+                              item.spotTrigger,
+                              (config.entryOrderMode ?? 'AUTO_SL_LIMIT') === 'AUTO_SL_LIMIT' && sigHigh > 0
+                                ? { triggerHigh: sigHigh }
+                                : undefined
+                            );
+                          }}
                           className={`min-h-[32px] px-3 text-[11px] font-bold rounded-lg text-white whitespace-nowrap disabled:opacity-50 ${
                             isCe ? 'bg-emerald-600 hover:bg-emerald-500' : 'bg-red-600 hover:bg-red-500'
                           }`}
                         >
-                          Buy {config.strikeMode} {item.side} · LIMIT ({config.mode === 'live' ? 'Fyers' : 'Paper'})
+                          Buy {config.strikeMode} {item.side} · {(config.entryOrderMode ?? 'AUTO_SL_LIMIT') === 'AUTO_SL_LIMIT' ? 'SL-LMT/LMT' : 'LIMIT'} ({config.mode === 'live' ? 'Fyers' : 'Paper'})
                         </button>
                       );
                     })()}
@@ -2777,7 +2995,9 @@ export function NiftyScreenerTab({ fyersStatus }: NiftyScreenerTabProps) {
                       <td className="py-2 pr-3 whitespace-nowrap">{ord.optionSymbol}</td>
                       <td className="py-2 pr-3 whitespace-nowrap">{ord.qty}</td>
                       <td className="py-2 pr-3 whitespace-nowrap font-semibold">
-                        ₹{ord.limitPrice.toFixed(2)}
+                        {ord.orderType === 'STOP_LIMIT' && ord.stopPrice
+                          ? `Trig ₹${ord.stopPrice.toFixed(2)} → ₹${ord.limitPrice.toFixed(2)}`
+                          : `₹${ord.limitPrice.toFixed(2)}`}
                       </td>
                       <td className="py-2 pr-3 whitespace-nowrap">{formatInr(ord.capitalRequired)}</td>
                       <td className="py-2 pr-3 whitespace-nowrap">

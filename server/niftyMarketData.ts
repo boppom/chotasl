@@ -642,24 +642,60 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
       return;
     }
 
-    const requestedOrderType: 'LIMIT' | 'MARKET' =
-      String(body.orderType ?? 'LIMIT').trim().toUpperCase() === 'MARKET' ? 'MARKET' : 'LIMIT';
+    const rawOrderType = String(body.orderType ?? 'LIMIT').trim().toUpperCase();
+    const requestedOrderType: 'LIMIT' | 'STOP_LIMIT' | 'MARKET' =
+      rawOrderType === 'MARKET'
+        ? 'MARKET'
+        : rawOrderType === 'STOP_LIMIT'
+          ? 'STOP_LIMIT'
+          : 'LIMIT';
+    const rawStopPrice = Number(body.stopPrice ?? 0);
+    const rawLimitPrice = Number(body.limitPrice ?? body.price ?? 0);
+
+    if (requestedOrderType === 'STOP_LIMIT' && side === 'BUY') {
+      if (!Number.isFinite(rawStopPrice) || rawStopPrice <= 0) {
+        res.status(400).json({ ok: false, error: 'Valid trigger stopPrice (signal candle high) required for SL-Limit BUY.' });
+        return;
+      }
+    }
+
+    const initialStopTick =
+      requestedOrderType === 'STOP_LIMIT' && side === 'BUY' ? roundTick(Math.max(0.05, rawStopPrice)) : 0;
+    const initialLimitTick =
+      requestedOrderType === 'STOP_LIMIT' && side === 'BUY'
+        ? Number.isFinite(rawLimitPrice) && rawLimitPrice >= initialStopTick
+          ? roundTick(rawLimitPrice)
+          : roundTick(Math.max(initialStopTick + 0.05, initialStopTick * 1.01))
+        : entryLtp;
+
     const istNow = getIstNowParts();
     const submittedAtIst = `${istNow.dateStr} ${istNow.timeHms} IST`;
 
     if (mode === 'paper') {
+      const paperEffectiveType: 'LIMIT' | 'STOP_LIMIT' | 'MARKET' =
+        requestedOrderType === 'STOP_LIMIT' && side === 'BUY' && entryLtp >= initialStopTick
+          ? 'LIMIT'
+          : requestedOrderType;
+      const paperStop = paperEffectiveType === 'STOP_LIMIT' ? initialStopTick : 0;
+      const paperLimit = paperEffectiveType === 'STOP_LIMIT' ? initialLimitTick : entryLtp;
       const orderId = `NSIM-${Math.floor(100000 + Math.random() * 899999)}`;
       res.json({
         ok: true,
         mode: 'paper',
-        orderType: requestedOrderType,
+        orderType: paperEffectiveType,
         brokerOrderId: orderId,
-        limitPrice: entryLtp,
-        fillPrice: entryLtp,
+        stopPrice: paperStop || undefined,
+        limitPrice: paperLimit,
+        fillPrice: paperEffectiveType === 'STOP_LIMIT' ? paperStop : paperLimit,
         slippagePts: 0,
         brokerStatus: 'SIMULATED',
         submittedAtIst,
-        message: `Paper ${requestedOrderType} ${side} ${qty} ${symbol} @ ₹${entryLtp.toFixed(2)} (0 slippage)`,
+        message:
+          paperEffectiveType === 'STOP_LIMIT'
+            ? `Paper SL-Limit ${side} ${qty} ${symbol} · Trigger ₹${paperStop.toFixed(2)} → Limit ₹${paperLimit.toFixed(2)}`
+            : requestedOrderType === 'STOP_LIMIT' && paperEffectiveType === 'LIMIT'
+              ? `Paper BUY LIMIT ${qty} ${symbol} @ ₹${paperLimit.toFixed(2)} (LTP already crossed signal high ₹${initialStopTick.toFixed(2)})`
+              : `Paper ${paperEffectiveType} ${side} ${qty} ${symbol} @ ₹${paperLimit.toFixed(2)} (0 slippage)`,
       });
       return;
     }
@@ -680,9 +716,9 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
       return;
     }
 
-    // Fetch exact live Fyers quote right before pushing a zero-slippage LIMIT order
-    let exactLimitPrice = entryLtp;
-    if (requestedOrderType === 'LIMIT') {
+    // Fetch exact live Fyers quote right before pushing order (prevents invalid SL-Limit if LTP already crossed trigger high)
+    let liveLp = 0;
+    if (requestedOrderType === 'LIMIT' || requestedOrderType === 'STOP_LIMIT') {
       try {
         const qUrl = new URL(`${FYERS_API_HOST}/data/quotes`);
         qUrl.searchParams.set('symbols', symbol);
@@ -699,24 +735,48 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
             s?: string;
             d?: Array<{ n?: string; s?: string; v?: { lp?: number } }>;
           };
-          const liveLp = Number(qJson.d?.[0]?.v?.lp);
-          if (qJson.s === 'ok' && Number.isFinite(liveLp) && liveLp > 0) {
-            exactLimitPrice = roundTick(liveLp);
+          const lpVal = Number(qJson.d?.[0]?.v?.lp);
+          if (qJson.s === 'ok' && Number.isFinite(lpVal) && lpVal > 0) {
+            liveLp = roundTick(lpVal);
           }
         }
       } catch {
-        // Fall back to validated UI limit price if quote request times out
+        // Fall back to validated UI price if quote request times out
       }
+    }
+
+    let effectiveOrderType: 'LIMIT' | 'STOP_LIMIT' | 'MARKET' = requestedOrderType;
+    let exactStopPrice = 0;
+    let exactLimitPrice = entryLtp;
+    let autoDowngradedNote = '';
+
+    if (requestedOrderType === 'STOP_LIMIT' && side === 'BUY') {
+      const refLtp = liveLp > 0 ? liveLp : entryLtp;
+      if (refLtp >= initialStopTick) {
+        // Option already crossed the signal candle high -> place direct BUY LIMIT at live quote
+        effectiveOrderType = 'LIMIT';
+        exactStopPrice = 0;
+        exactLimitPrice = refLtp;
+        autoDowngradedNote = ` (LTP ₹${refLtp.toFixed(2)} crossed signal high ₹${initialStopTick.toFixed(2)} → BUY LIMIT)`;
+      } else {
+        effectiveOrderType = 'STOP_LIMIT';
+        exactStopPrice = initialStopTick;
+        exactLimitPrice = initialLimitTick;
+      }
+    } else if (requestedOrderType === 'LIMIT') {
+      exactLimitPrice = liveLp > 0 ? liveLp : entryLtp;
+    } else {
+      exactLimitPrice = 0;
     }
 
     const payload: Record<string, unknown> = {
       symbol,
       qty,
-      type: requestedOrderType === 'LIMIT' ? 1 : 2, // 1 = Zero-slippage LIMIT order, 2 = MARKET (emergency exit)
+      type: effectiveOrderType === 'MARKET' ? 2 : effectiveOrderType === 'STOP_LIMIT' ? 4 : 1, // 4 = SL-Limit, 1 = LIMIT, 2 = MARKET
       side: side === 'BUY' ? 1 : -1,
       productType: 'INTRADAY',
-      limitPrice: requestedOrderType === 'LIMIT' ? exactLimitPrice : 0,
-      stopPrice: 0,
+      limitPrice: effectiveOrderType === 'MARKET' ? 0 : exactLimitPrice,
+      stopPrice: effectiveOrderType === 'STOP_LIMIT' ? exactStopPrice : 0,
       validity: 'DAY',
       disclosedQty: 0,
       offlineOrder: false,
@@ -741,7 +801,8 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
         res.status(502).json({
           ok: false,
           mode: 'live',
-          orderType: requestedOrderType,
+          orderType: effectiveOrderType,
+          stopPrice: exactStopPrice || undefined,
           limitPrice: exactLimitPrice,
           brokerStatus: 'REJECTED',
           submittedAtIst,
@@ -752,20 +813,25 @@ export function registerNiftyRoutes(app: Express, deps: NiftyRouteDeps): void {
       res.json({
         ok: true,
         mode: 'live',
-        orderType: requestedOrderType,
+        orderType: effectiveOrderType,
         brokerOrderId: data.id || 'OK',
+        stopPrice: exactStopPrice || undefined,
         limitPrice: exactLimitPrice,
-        fillPrice: exactLimitPrice,
+        fillPrice: effectiveOrderType === 'STOP_LIMIT' ? exactStopPrice : exactLimitPrice,
         slippagePts: 0,
         brokerStatus: 'SUBMITTED',
         submittedAtIst,
-        message: `Live Fyers ${requestedOrderType} ${side} ${qty} ${symbol} @ ₹${exactLimitPrice.toFixed(2)} (ID: ${data.id || 'OK'}) — ${data.message || 'Accepted'}`,
+        message:
+          effectiveOrderType === 'STOP_LIMIT'
+            ? `Live Fyers SL-Limit ${side} ${qty} ${symbol} · Trigger ₹${exactStopPrice.toFixed(2)} → Limit ₹${exactLimitPrice.toFixed(2)} (ID: ${data.id || 'OK'}) — ${data.message || 'Accepted'}`
+            : `Live Fyers ${effectiveOrderType} ${side} ${qty} ${symbol} @ ₹${exactLimitPrice.toFixed(2)}${autoDowngradedNote} (ID: ${data.id || 'OK'}) — ${data.message || 'Accepted'}`,
       });
     } catch {
       res.status(502).json({
         ok: false,
         mode: 'live',
-        orderType: requestedOrderType,
+        orderType: effectiveOrderType,
+        stopPrice: exactStopPrice || undefined,
         limitPrice: exactLimitPrice,
         brokerStatus: 'REJECTED',
         submittedAtIst,
