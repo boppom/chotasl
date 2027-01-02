@@ -1535,16 +1535,20 @@ export function registerHourlyScannerRoutes(app: Express, deps: HourlyScannerRou
     const body = (req.body ?? {}) as {
       fyersSymbol?: string;
       qty?: number;
-      orderType?: 'LIMIT' | 'MARKET';
+      orderType?: 'STOP_LIMIT' | 'LIMIT' | 'MARKET';
       limitPrice?: number;
+      stopPrice?: number;
       stopLossPts?: number;
       takeProfitPts?: number;
     };
 
     const symbol = String(body.fyersSymbol ?? '').trim().toUpperCase();
     const qty = Math.round(Number(body.qty ?? 0));
-    const orderType = body.orderType === 'MARKET' ? 'MARKET' : 'LIMIT';
+    const orderTypeRaw = String(body.orderType ?? 'LIMIT').trim().toUpperCase();
+    const orderType: 'STOP_LIMIT' | 'LIMIT' | 'MARKET' =
+      orderTypeRaw === 'MARKET' ? 'MARKET' : orderTypeRaw === 'STOP_LIMIT' ? 'STOP_LIMIT' : 'LIMIT';
     const rawLimit = Number(body.limitPrice ?? 0);
+    const rawStop = Number(body.stopPrice ?? 0);
 
     if (!OPTION_SYMBOL_RE.test(symbol)) {
       res.status(400).json({ ok: false, error: `Invalid Fyers option symbol: ${symbol || 'empty'}` });
@@ -1558,15 +1562,29 @@ export function registerHourlyScannerRoutes(app: Express, deps: HourlyScannerRou
       res.status(400).json({ ok: false, error: 'Valid limit price required for LIMIT order.' });
       return;
     }
+    if (orderType === 'STOP_LIMIT' && (!Number.isFinite(rawStop) || rawStop <= 0)) {
+      res.status(400).json({ ok: false, error: 'Valid trigger stopPrice required for SL-Limit (STOP_LIMIT) order.' });
+      return;
+    }
+
+    const stopTick = orderType === 'STOP_LIMIT' ? roundTick(rawStop) : 0;
+    const limitTick =
+      orderType === 'MARKET'
+        ? 0
+        : orderType === 'STOP_LIMIT'
+        ? Number.isFinite(rawLimit) && rawLimit >= stopTick
+          ? roundTick(rawLimit)
+          : roundTick(Math.max(stopTick + 0.05, stopTick * 1.005))
+        : roundTick(rawLimit);
 
     const payload: Record<string, unknown> = {
       symbol,
       qty,
-      type: orderType === 'MARKET' ? 2 : 1,
+      type: orderType === 'MARKET' ? 2 : orderType === 'STOP_LIMIT' ? 4 : 1,
       side: 1,
       productType: 'INTRADAY',
-      limitPrice: orderType === 'LIMIT' ? roundTick(rawLimit) : 0,
-      stopPrice: 0,
+      limitPrice: limitTick,
+      stopPrice: stopTick,
       validity: 'DAY',
       disclosedQty: 0,
       offlineOrder: false,
@@ -1604,6 +1622,7 @@ export function registerHourlyScannerRoutes(app: Express, deps: HourlyScannerRou
         symbol,
         qty,
         orderType,
+        stopPrice: payload.stopPrice,
         limitPrice: payload.limitPrice,
         submittedAtIst: `${ist.timeHms} IST`,
       });

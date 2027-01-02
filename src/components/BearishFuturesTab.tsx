@@ -57,6 +57,10 @@ function formatInr(val: number): string {
   return `₹${val.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
 }
 
+function roundTick(val: number): number {
+  return Number((Math.round(val * 20) / 20).toFixed(2));
+}
+
 export function BearishFuturesTab({ fyersStatus }: BearishFuturesTabProps) {
   const [subTab, setSubTab] = useState<SubTab>('scan');
 
@@ -76,7 +80,7 @@ export function BearishFuturesTab({ fyersStatus }: BearishFuturesTabProps) {
 
   // Selected row detail & Fyers order ticket
   const [selectedRow, setSelectedRow] = useState<BearishFuturesResultRow | null>(null);
-  const [orderType, setOrderType] = useState<'LIMIT' | 'MARKET'>('LIMIT');
+  const [orderTypeMode, setOrderTypeMode] = useState<'AUTO' | 'STOP_LIMIT' | 'LIMIT' | 'MARKET'>('AUTO');
   const [orderLots, setOrderLots] = useState<number>(1);
   const [orderBusy, setOrderBusy] = useState(false);
   const [orderStatus, setOrderStatus] = useState<{ ok: boolean; text: string } | null>(null);
@@ -176,11 +180,58 @@ export function BearishFuturesTab({ fyersStatus }: BearishFuturesTabProps) {
   const handleSelectRow = (row: BearishFuturesResultRow) => {
     setSelectedRow(row);
     setOrderStatus(null);
+    setOrderTypeMode('AUTO');
     setOrderLots(1);
   };
 
+  const resolvedOrder = useMemo(() => {
+    if (!selectedRow) return null;
+    const opt = selectedRow.atmPe;
+    const breakoutEntry =
+      selectedRow.optFirst15mHigh != null && selectedRow.optFirst15mHigh > 0
+        ? roundTick(selectedRow.optFirst15mHigh)
+        : roundTick(opt.entryPremium);
+    const ltp = opt.currentPremium > 0 ? roundTick(opt.currentPremium) : breakoutEntry;
+    const movedAboveEntry = ltp >= breakoutEntry;
+    const effectiveOrderType: 'STOP_LIMIT' | 'LIMIT' | 'MARKET' =
+      orderTypeMode === 'AUTO'
+        ? movedAboveEntry
+          ? 'LIMIT'
+          : 'STOP_LIMIT'
+        : orderTypeMode;
+    const stopPrice = effectiveOrderType === 'STOP_LIMIT' ? breakoutEntry : 0;
+    const limitPrice =
+      effectiveOrderType === 'MARKET'
+        ? 0
+        : effectiveOrderType === 'STOP_LIMIT'
+        ? roundTick(Math.max(breakoutEntry + 0.05, breakoutEntry * 1.005))
+        : movedAboveEntry
+        ? ltp
+        : breakoutEntry;
+    const refEntry = effectiveOrderType === 'STOP_LIMIT' ? stopPrice : ltp;
+    const slPts = Math.max(0, roundTick(refEntry - opt.firstCandleLowSl));
+    const tpPts = Math.max(0, roundTick(opt.target1Price - refEntry));
+    const reasonText =
+      orderTypeMode !== 'AUTO'
+        ? `Manual override: ${effectiveOrderType === 'STOP_LIMIT' ? 'SL-Limit (SL-L)' : effectiveOrderType}`
+        : movedAboveEntry
+        ? `LTP ${formatInr(ltp)} ≥ 15m High ${formatInr(breakoutEntry)} — price already broke out, so BUY Limit @ LTP`
+        : `LTP ${formatInr(ltp)} < 15m High ${formatInr(breakoutEntry)} — waiting for breakout, so SL-Limit (SL-L) at trigger`;
+    return {
+      breakoutEntry,
+      ltp,
+      movedAboveEntry,
+      effectiveOrderType,
+      stopPrice,
+      limitPrice,
+      slPts,
+      tpPts,
+      reasonText,
+    };
+  }, [selectedRow, orderTypeMode]);
+
   const handlePlaceFyersOrder = async () => {
-    if (!selectedRow) return;
+    if (!selectedRow || !resolvedOrder) return;
     const opt = selectedRow.atmPe;
     if (!fyersStatus?.configured) {
       setOrderStatus({ ok: false, text: 'Connect Fyers in the top bar before placing live orders.' });
@@ -198,9 +249,6 @@ export function BearishFuturesTab({ fyersStatus }: BearishFuturesTabProps) {
     setOrderStatus(null);
     try {
       const qty = Math.max(1, orderLots) * opt.lotSize;
-      const limitPrice = opt.currentPremium > 0 ? opt.currentPremium : opt.entryPremium;
-      const slPts = Math.max(0, limitPrice - opt.firstCandleLowSl);
-      const tpPts = Math.max(0, opt.target1Price - limitPrice);
       const resp = await fetch('/api/hourly-scanner/order', {
         method: 'POST',
         credentials: 'include',
@@ -208,14 +256,18 @@ export function BearishFuturesTab({ fyersStatus }: BearishFuturesTabProps) {
         body: JSON.stringify({
           fyersSymbol: opt.fyersSymbol,
           qty,
-          orderType,
-          limitPrice,
-          stopLossPts: slPts,
-          takeProfitPts: tpPts,
+          orderType: resolvedOrder.effectiveOrderType,
+          stopPrice: resolvedOrder.stopPrice,
+          limitPrice: resolvedOrder.limitPrice,
+          stopLossPts: resolvedOrder.slPts,
+          takeProfitPts: resolvedOrder.tpPts,
         }),
       });
       const json = (await resp.json()) as {
         ok?: boolean;
+        orderType?: 'STOP_LIMIT' | 'LIMIT' | 'MARKET';
+        stopPrice?: number;
+        limitPrice?: number;
         brokerOrderId?: string;
         brokerMessage?: string;
         error?: string;
@@ -228,9 +280,17 @@ export function BearishFuturesTab({ fyersStatus }: BearishFuturesTabProps) {
         });
         return;
       }
+      const pushedType = json.orderType ?? resolvedOrder.effectiveOrderType;
+      const priceDetail =
+        pushedType === 'STOP_LIMIT'
+          ? `Trigger ₹${Number(json.stopPrice ?? resolvedOrder.stopPrice).toFixed(2)} / Limit ₹${Number(json.limitPrice ?? resolvedOrder.limitPrice).toFixed(2)}`
+          : pushedType === 'LIMIT'
+          ? `Limit ₹${Number(json.limitPrice ?? resolvedOrder.limitPrice).toFixed(2)}`
+          : 'MARKET';
+      const typeLabel = pushedType === 'STOP_LIMIT' ? 'SL-LIMIT (SL-L)' : pushedType === 'LIMIT' ? 'BUY LIMIT' : 'MARKET';
       setOrderStatus({
         ok: true,
-        text: `Fyers ${orderType} BUY punched (${opt.fyersSymbol}, Qty ${qty})${
+        text: `Fyers ${typeLabel} BUY punched (${opt.fyersSymbol}, Qty ${qty} · ${priceDetail})${
           json.brokerOrderId ? ` · ID ${json.brokerOrderId}` : ''
         } · ${json.submittedAtIst ?? ''}`,
       });
@@ -816,65 +876,104 @@ export function BearishFuturesTab({ fyersStatus }: BearishFuturesTabProps) {
                 </div>
               </div>
 
-              {/* Direct Fyers Order Ticket (reusing /api/hourly-scanner/order) */}
-              <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 space-y-3">
-                <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-                  <div>
-                    <div className="text-sm font-semibold text-slate-900 dark:text-white">
-                      Punch ATM PE Order on Shared Fyers API
-                    </div>
-                    <div className="text-xs font-mono text-slate-500">
-                      {selectedRow.atmPe.fyersSymbol ?? 'Fyers contract symbol lookup unavailable'}
+              {/* Direct Fyers Order Ticket (reusing /api/hourly-scanner/order with Smart SL-Limit) */}
+              {resolvedOrder && (
+                <div className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 p-4 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="text-sm font-semibold text-slate-900 dark:text-white">
+                          Punch ATM PE Order on Shared Fyers API
+                        </div>
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-bold uppercase font-mono ${
+                            resolvedOrder.effectiveOrderType === 'STOP_LIMIT'
+                              ? 'bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800'
+                              : resolvedOrder.effectiveOrderType === 'LIMIT'
+                              ? 'bg-sky-100 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300 border border-sky-200 dark:border-sky-800'
+                              : 'bg-slate-200 dark:bg-slate-800 text-slate-800 dark:text-slate-200'
+                          }`}
+                        >
+                          {resolvedOrder.effectiveOrderType === 'STOP_LIMIT'
+                            ? 'SL-LIMIT (SL-L)'
+                            : resolvedOrder.effectiveOrderType === 'LIMIT'
+                            ? 'BUY LIMIT'
+                            : 'MARKET'}
+                        </span>
+                      </div>
+                      <div className="text-xs font-mono text-slate-500 mt-0.5">
+                        {selectedRow.atmPe.fyersSymbol ?? 'Fyers contract symbol lookup unavailable'}
+                        {resolvedOrder.effectiveOrderType === 'STOP_LIMIT'
+                          ? ` · Trigger ₹${resolvedOrder.stopPrice.toFixed(2)} · Limit ₹${resolvedOrder.limitPrice.toFixed(2)}`
+                          : resolvedOrder.effectiveOrderType === 'LIMIT'
+                          ? ` · Limit ₹${resolvedOrder.limitPrice.toFixed(2)}`
+                          : ''}
+                      </div>
+                      <div className="text-[11px] text-slate-600 dark:text-slate-400 mt-1">
+                        {resolvedOrder.reasonText}
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                <div className="flex flex-wrap items-center gap-3">
-                  <select
-                    value={orderType}
-                    onChange={(e) => setOrderType(e.target.value as 'LIMIT' | 'MARKET')}
-                    className="min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold"
-                  >
-                    <option value="LIMIT">LIMIT (Zero Slippage @ LTP)</option>
-                    <option value="MARKET">MARKET</option>
-                  </select>
-                  <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
-                    Lots
-                    <input
-                      type="number"
-                      min={1}
-                      max={20}
-                      value={orderLots}
-                      onChange={(e) => setOrderLots(Math.max(1, Number(e.target.value) || 1))}
-                      className="w-16 min-h-[38px] px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-xs text-right"
-                    />
-                    <span className="font-mono text-slate-500">
-                      ({orderLots * selectedRow.atmPe.lotSize} qty)
-                    </span>
-                  </label>
-                  <button
-                    type="button"
-                    disabled={orderBusy || !fyersStatus?.configured || !selectedRow.atmPe.fyersSymbol}
-                    onClick={() => void handlePlaceFyersOrder()}
-                    className="min-h-[38px] inline-flex items-center gap-1.5 px-4 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold disabled:opacity-50"
-                  >
-                    <Send className="w-3.5 h-3.5" aria-hidden="true" />
-                    {orderBusy ? 'Sending…' : `BUY ${selectedRow.atmPe.contract} on Fyers`}
-                  </button>
-                </div>
-
-                {orderStatus && (
-                  <div
-                    className={`rounded-lg px-3 py-2 text-xs ${
-                      orderStatus.ok
-                        ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-900'
-                        : 'bg-rose-50 dark:bg-rose-950/50 text-rose-800 dark:text-rose-200 border border-rose-200 dark:border-rose-900'
-                    }`}
-                  >
-                    {orderStatus.text}
+                  <div className="flex flex-wrap items-center gap-3">
+                    <select
+                      value={orderTypeMode}
+                      onChange={(e) =>
+                        setOrderTypeMode(e.target.value as 'AUTO' | 'STOP_LIMIT' | 'LIMIT' | 'MARKET')
+                      }
+                      className="min-h-[38px] px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-semibold"
+                    >
+                      <option value="AUTO">
+                        AUTO ({resolvedOrder.movedAboveEntry ? 'BUY Limit @ LTP' : 'SL-Limit @ 15m High'})
+                      </option>
+                      <option value="STOP_LIMIT">SL-Limit (Trigger ₹{resolvedOrder.breakoutEntry.toFixed(2)})</option>
+                      <option value="LIMIT">BUY Limit (₹{resolvedOrder.ltp.toFixed(2)})</option>
+                      <option value="MARKET">MARKET</option>
+                    </select>
+                    <label className="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300">
+                      Lots
+                      <input
+                        type="number"
+                        min={1}
+                        max={20}
+                        value={orderLots}
+                        onChange={(e) => setOrderLots(Math.max(1, Number(e.target.value) || 1))}
+                        className="w-16 min-h-[38px] px-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono text-xs text-right"
+                      />
+                      <span className="font-mono text-slate-500">
+                        ({orderLots * selectedRow.atmPe.lotSize} qty)
+                      </span>
+                    </label>
+                    <button
+                      type="button"
+                      disabled={orderBusy || !fyersStatus?.configured || !selectedRow.atmPe.fyersSymbol}
+                      onClick={() => void handlePlaceFyersOrder()}
+                      className="min-h-[38px] inline-flex items-center gap-1.5 px-4 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-semibold disabled:opacity-50"
+                    >
+                      <Send className="w-3.5 h-3.5" aria-hidden="true" />
+                      {orderBusy
+                        ? 'Sending…'
+                        : resolvedOrder.effectiveOrderType === 'STOP_LIMIT'
+                        ? `SL-LIMIT BUY ${selectedRow.atmPe.contract}`
+                        : resolvedOrder.effectiveOrderType === 'LIMIT'
+                        ? `BUY LIMIT ${selectedRow.atmPe.contract}`
+                        : `MARKET BUY ${selectedRow.atmPe.contract}`}
+                    </button>
                   </div>
-                )}
-              </div>
+                </div>
+              )}
+
+              {orderStatus && (
+                <div
+                  className={`rounded-lg px-3 py-2 text-xs ${
+                    orderStatus.ok
+                      ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-200 border border-emerald-200 dark:border-emerald-900'
+                      : 'bg-rose-50 dark:bg-rose-950/50 text-rose-800 dark:text-rose-200 border border-rose-200 dark:border-rose-900'
+                  }`}
+                >
+                  {orderStatus.text}
+                </div>
+              )}
             </section>
           )}
         </div>
